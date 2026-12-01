@@ -22,7 +22,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <!-- LZ-String (Compress Exam Data into Student URL for 100% instant mobile loading) -->
   <script src="https://cdn.jsdelivr.net/npm/lz-string@1.5.0/libs/lz-string.min.js"></script>
-  <link rel="stylesheet" href="css/style.css?v=20261124b" />
+  <link rel="stylesheet" href="css/style.css?v=20261201" />
 </head>
 <body class="studio-theme">
 
@@ -50,29 +50,29 @@
       </div>
 
       <h1 class="trainer-login-title">Hana Exam Online</h1>
-      <p class="trainer-login-subtitle">ระบบสร้างข้อสอบและประเมินผลออนไลน์แบบ Real-time</p>
+      <p class="trainer-login-subtitle">เข้าสู่ระบบสำหรับผู้ดูแลระบบ (Admin) และผู้สอน (Trainer)</p>
 
       <form id="trainerLoginForm" onsubmit="handleTrainerLoginSubmit(event)" style="text-align:left;margin-top:20px;">
         <div class="form-group">
-          <label for="loginEmpIdInput">รหัสพนักงานผู้สอน (Trainer Employee ID)</label>
-          <input type="text" id="loginEmpIdInput" class="form-input" placeholder="เช่น 056894" autocomplete="username" required />
+          <label for="loginEmpIdInput">ชื่อผู้ใช้ (Username)</label>
+          <input type="text" id="loginEmpIdInput" class="form-input" placeholder="กรอก Username ที่ได้รับจาก Admin" autocomplete="username" required />
         </div>
 
         <div class="form-group">
-          <label for="loginPasswordInput">รหัสผ่าน (4 ตัวท้ายของรหัสพนักงาน)</label>
+          <label for="loginPasswordInput">รหัสผ่าน (Password)</label>
           <div style="position:relative;">
-            <input type="password" id="loginPasswordInput" class="form-input" placeholder="กรอก 4 ตัวท้ายของรหัสพนักงาน เช่น 6894" autocomplete="current-password" required style="padding-right:44px;" />
+            <input type="password" id="loginPasswordInput" class="form-input" placeholder="กรอกรหัสผ่าน" autocomplete="current-password" required style="padding-right:44px;" />
             <button type="button" onclick="toggleLoginPasswordVisibility()" title="แสดง/ซ่อนรหัสผ่าน" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;font-size:1rem;color:#64748b;">👁</button>
           </div>
           <small style="display:block;color:#64748b;margin-top:5px;font-size:0.78rem;">
-            💡 ใช้รหัสพนักงาน + รหัสผ่าน 4 ตัวท้าย (ระบบจะสร้างห้องสอบประจำตัวให้อัตโนมัติ)
+            🔒 เฉพาะผู้ดูแลระบบ (Admin) และผู้สอนที่ได้รับ Username / Password จาก Admin เท่านั้น
           </small>
         </div>
 
         <div id="trainerLoginError" style="display:none;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;border-radius:8px;padding:9px 12px;font-size:0.84rem;margin-bottom:14px;font-weight:600;"></div>
 
         <button type="submit" id="trainerLoginSubmitBtn" class="btn-primary-blue" style="width:100%;justify-content:center;padding:12px;font-size:0.96rem;border-radius:10px;">
-          🔐 เข้าสู่ระบบผู้สอน (Trainer Login)
+          🔐 เข้าสู่ระบบ (Sign In)
         </button>
       </form>
 
@@ -112,6 +112,9 @@
         <button class="nav-tab" data-tab="live" onclick="switchTab('live')">
           <span class="live-pulse-dot"></span>
           <span>Live Results</span>
+        </button>
+        <button class="nav-tab" id="navTabUsers" data-tab="users" onclick="switchTab('users')" style="display:none;">
+          👑 จัดการผู้สอน
         </button>
       </nav>
     </div>
@@ -642,6 +645,71 @@
       </div>
     </section>
 
+    <!-- 5.5 ADMIN TRAINER ACCOUNT MANAGEMENT TAB (ADMIN ONLY) -->
+    <section id="view-users" class="view-section">
+      <div class="library-header">
+        <div>
+          <h1 class="library-title">👑 จัดการบัญชีผู้สอน (Trainer Accounts)</h1>
+          <p style="font-size:0.88rem;color:#6b7280;margin-top:2px;">
+            Admin กำหนด Username และ Password ให้ผู้สอนแต่ละท่าน พร้อมซิงค์ลง Google Sheets อัตโนมัติ (ป้องกันบุคคลอื่นเข้ามาแก้ไขข้อสอบ)
+          </p>
+        </div>
+        <button class="btn-outline" onclick="refreshTrainerAccountsFromCloud()">🔄 ซิงค์รายชื่อผู้สอนจาก Google Sheets</button>
+      </div>
+
+      <!-- Create / Edit Trainer Account Form -->
+      <div class="live-results-card" style="margin-bottom:22px;">
+        <h3 style="font-size:1.06rem;font-weight:700;color:#1e3a8a;margin-bottom:14px;" id="adminUserFormHeading">
+          ➕ เพิ่ม / แก้ไขบัญชีผู้สอน
+        </h3>
+        <form id="adminTrainerAccountForm" onsubmit="saveAdminTrainerAccount(event)">
+          <div class="admin-user-form-grid">
+            <div class="form-group" style="margin-bottom:0;">
+              <label>Username (ชื่อผู้ใช้ผู้สอน) *</label>
+              <input type="text" id="adminUserUsername" class="form-input" placeholder="เช่น hrd01 หรือ thanat" required />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>Password (รหัสผ่าน) *</label>
+              <input type="text" id="adminUserPassword" class="form-input" placeholder="กำหนดรหัสผ่านให้ผู้สอน" required />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>ชื่อ-นามสกุลผู้สอน (Display Name)</label>
+              <input type="text" id="adminUserName" class="form-input" placeholder="เช่น คุณธนัท ยอดวงศ์" />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>แผนก (Department)</label>
+              <input type="text" id="adminUserDept" class="form-input" placeholder="เช่น HRD / QA / Production" />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>ห้องสอบประจำตัว (Default Room)</label>
+              <input type="text" id="adminUserRoom" class="form-input" placeholder="เช่น HANA01 (เว้นว่างจะสร้างอัตโนมัติ)" style="text-transform:uppercase;font-weight:600;" />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>สิทธิ์การใช้งาน (Role)</label>
+              <select id="adminUserRole" class="form-select">
+                <option value="trainer">ผู้สอน (Trainer)</option>
+                <option value="admin">ผู้ดูแลระบบ (Admin)</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;align-items:center;">
+            <button type="submit" class="btn-primary-blue" id="adminSaveUserBtn">💾 บันทึกบัญชีผู้สอน (Save & Sync)</button>
+            <button type="button" class="btn-outline" onclick="resetAdminTrainerForm()">ล้างฟอร์ม</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Trainer Accounts List -->
+      <div class="live-results-card" style="padding:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
+          <h3 style="font-size:1.05rem;font-weight:700;color:#1e293b;">
+            รายชื่อบัญชีผู้สอนทั้งหมด (<span id="adminUsersCount">0</span> บัญชี)
+          </h3>
+        </div>
+        <div id="adminUsersTableContainer" style="overflow-x:auto;"></div>
+      </div>
+    </section>
+
     <!-- 6. STUDENT / EXAMINEE MOBILE VIEW -->
     <section id="view-student" class="view-section">
       <div class="student-portal-wrap">
@@ -650,7 +718,7 @@
           <div class="student-card-header">
             <img src="assets/hana-logo.jpg" alt="HANA" class="hana-login-logo-img" style="max-height:46px;margin:0 auto 10px;display:block;" onerror="this.style.display='none';" />
             <h2 style="font-size:1.35rem;color:#1e3a8a;">Hana Exam Online</h2>
-            <p style="font-size:0.88rem;color:#6b7280;margin-top:4px;">เลือกหรือกรอกรหัสห้องสอบ และระบุรหัสพนักงาน-ชื่อเพื่อเริ่มทำข้อสอบ</p>
+            <p style="font-size:0.88rem;color:#6b7280;margin-top:4px;">เลือกหรือกรอกรหัสห้องสอบ และกรอกรหัสประจำตัวพนักงาน ระบบจะแสดงชื่ออัตโนมัติ</p>
             <div id="stuDetectedQuizBanner" style="margin-top:10px;padding:8px 12px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;font-size:0.84rem;color:#1e40af;font-weight:600;">
               ชุดข้อสอบที่เปิดสอบ: แบบวัดผลการปฐมนิเทศ พนักงานรายวัน 25 ข้อ
             </div>
@@ -661,8 +729,23 @@
             <datalist id="availableRoomsDatalist"></datalist>
           </div>
           <div class="form-group" id="stuNameGroup">
-            <label id="stuNameLabel">รหัสพนักงาน และ ชื่อ - นามสกุล (Employee ID & Name)</label>
-            <input type="text" id="stuNameInput" class="form-input" placeholder="เช่น 056894 Thanat" />
+            <label id="stuNameLabel">รหัสประจำตัวพนักงาน (Employee ID) *</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="stuEmpIdInput" class="form-input" placeholder="กรอกรหัสพนักงาน เช่น 056894"
+                inputmode="numeric" autocomplete="off"
+                oninput="handleStudentEmpIdInput()"
+                onkeydown="if(event.key==='Enter'){event.preventDefault();lookupStudentEmployeeNow();}"
+                style="font-weight:700;letter-spacing:0.6px;" />
+              <button type="button" class="btn-outline" onclick="lookupStudentEmployeeNow()" title="ค้นหาชื่อพนักงาน" style="white-space:nowrap;padding:0 14px;">🔍 ค้นหา</button>
+            </div>
+            <!-- Auto-detected Employee Name Box -->
+            <div id="stuAutoNameBox" class="stu-auto-name-box" style="display:none;"></div>
+            <!-- Optional Manual Fallback (hidden by default; only shown if employee not found and user taps manual option) -->
+            <div id="stuManualNameWrap" style="display:none;margin-top:10px;">
+              <label style="font-size:0.8rem;color:#64748b;">กรอกชื่อ-นามสกุล (กรณีพนักงานใหม่ที่ยังไม่เข้าระบบฐานข้อมูล)</label>
+              <input type="text" id="stuManualNameInput" class="form-input" placeholder="พิมพ์ชื่อ - นามสกุล" />
+            </div>
+            <input type="hidden" id="stuNameInput" />
           </div>
           <div class="form-group" id="stuTeamSelectGroup" style="display:none;">
             <label>เลือกทีมสำหรับกิจกรรม Team Challenge</label>
@@ -1174,7 +1257,15 @@
         </div>
 
         <div class="form-group">
-          <label>4. Gemini API Key (สำหรับให้ AI ช่วยออกข้อสอบและสกัดข้อสอบจากไฟล์ Word/PDF ซับซ้อน)</label>
+          <label>4. ฐานข้อมูลรายชื่อพนักงาน Google Sheets (ดึงชื่ออัตโนมัติจากรหัสพนักงาน)</label>
+          <div style="display:flex;gap:8px;">
+            <input type="url" id="settingEmpDirUrl" class="form-input" value="https://docs.google.com/spreadsheets/d/163RszY_6sDDQXxWiPlkw7g5HCj_U4N49H7CMCmzWPEw/edit?gid=0#gid=0" readonly />
+            <a href="https://docs.google.com/spreadsheets/d/163RszY_6sDDQXxWiPlkw7g5HCj_U4N49H7CMCmzWPEw/edit?gid=0#gid=0" target="_blank" class="btn-outline" style="text-decoration:none;white-space:nowrap;">เปิดรายชื่อพนักงาน ↗</a>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>5. Gemini API Key (สำหรับให้ AI ช่วยออกข้อสอบและสกัดข้อสอบจากไฟล์ Word/PDF ซับซ้อน)</label>
           <input type="password" id="settingGeminiKey" class="form-input" placeholder="AIzaSy... (เว้นว่างได้ ระบบมีตัวแยกข้อสอบอัตโนมัติในตัว)" />
         </div>
 
@@ -1365,6 +1456,6 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/app.js?v=20261124"></script>
+  <script src="js/app.js?v=20261201"></script>
 </body>
 </html>

@@ -238,15 +238,68 @@ let currentStudent = {
   monitoringActive: false
 };
 
-const TRAINER_AUTH_KEY = 'HANA_EXAM_TRAINER_SESSION_V1';
+const TRAINER_AUTH_KEY = 'HANA_EXAM_TRAINER_SESSION_V2';
+const TRAINER_ACCOUNTS_KEY = 'HANA_EXAM_TRAINER_ACCOUNTS_V1';
+const EMPLOYEE_DIRECTORY_SPREADSHEET_ID = '163RszY_6sDDQXxWiPlkw7g5HCj_U4N49H7CMCmzWPEw';
+const MASTER_ADMIN_USERNAME = 'training';
+const MASTER_ADMIN_PASSWORD = 'training2026';
+
 let currentTrainer = null;
+let employeeDirectoryCache = null;
+let employeeDirectoryLoadingPromise = null;
+let employeeLookupDebounceTimer = null;
+let currentResolvedEmployee = null;
+let adminVisiblePasswordRows = {};
+
+function getDefaultTrainerAccounts() {
+  return [
+    {
+      username: MASTER_ADMIN_USERNAME,
+      password: MASTER_ADMIN_PASSWORD,
+      name: 'Training Admin (ผู้ดูแลระบบ)',
+      department: 'HRD / Training Center',
+      defaultRoom: 'HANA01',
+      role: 'admin',
+      active: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      lastLogin: ''
+    }
+  ];
+}
+
+function loadLocalTrainerAccounts() {
+  try {
+    const raw = localStorage.getItem(TRAINER_ACCOUNTS_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length > 0) {
+        if (!arr.some(a => String(a.username || '').toLowerCase() === MASTER_ADMIN_USERNAME)) {
+          arr.unshift(getDefaultTrainerAccounts()[0]);
+        }
+        return arr;
+      }
+    }
+  } catch (e) {}
+  const def = getDefaultTrainerAccounts();
+  localStorage.setItem(TRAINER_ACCOUNTS_KEY, JSON.stringify(def));
+  return def;
+}
+
+function saveLocalTrainerAccounts(accounts) {
+  const list = Array.isArray(accounts) ? accounts.slice() : getDefaultTrainerAccounts();
+  if (!list.some(a => String(a.username || '').toLowerCase() === MASTER_ADMIN_USERNAME)) {
+    list.unshift(getDefaultTrainerAccounts()[0]);
+  }
+  localStorage.setItem(TRAINER_ACCOUNTS_KEY, JSON.stringify(list));
+  return list;
+}
 
 function loadTrainerSession() {
   try {
     const raw = sessionStorage.getItem(TRAINER_AUTH_KEY) || localStorage.getItem(TRAINER_AUTH_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && parsed.employeeId) return parsed;
+      if (parsed && (parsed.username || parsed.employeeId)) return parsed;
     }
   } catch (e) {}
   return null;
@@ -264,13 +317,26 @@ function saveTrainerSession(trainerObj) {
   updateTrainerNavbarBadge();
 }
 
+function isCurrentUserAdmin() {
+  return Boolean(currentTrainer && String(currentTrainer.role || '').toLowerCase() === 'admin');
+}
+
 function updateTrainerNavbarBadge() {
   const empEl = document.getElementById('navTrainerEmpId');
   const pillEl = document.getElementById('trainerUserPill');
+  const usersTabBtn = document.getElementById('navTabUsers');
+  const isAdmin = isCurrentUserAdmin();
+
+  if (usersTabBtn) {
+    usersTabBtn.style.display = isAdmin ? 'inline-flex' : 'none';
+  }
   if (!empEl) return;
-  if (currentTrainer && currentTrainer.employeeId) {
-    empEl.textContent = '👤 ' + currentTrainer.employeeId;
-    if (pillEl) pillEl.title = `ผู้สอน: ${currentTrainer.name || currentTrainer.employeeId} (รหัสพนักงาน: ${currentTrainer.employeeId})`;
+  if (currentTrainer && (currentTrainer.username || currentTrainer.employeeId)) {
+    const label = currentTrainer.username || currentTrainer.employeeId;
+    empEl.textContent = isAdmin ? ('👑 ' + label.toUpperCase()) : ('👤 ' + label);
+    if (pillEl) {
+      pillEl.title = `${isAdmin ? 'ผู้ดูแลระบบ (Admin)' : 'ผู้สอน (Trainer)'}: ${currentTrainer.name || label}`;
+    }
   } else {
     empEl.textContent = 'GUEST';
   }
@@ -298,14 +364,20 @@ function enterStudentPortalFromLogin() {
   toggleStudentPortalMode(true);
 }
 
+/**
+ * ระบบ Login แบบควบคุมสิทธิ์โดย Admin (ยกเลิกการใช้รหัสพนักงาน + 4 ตัวท้ายแล้ว)
+ * - Master Admin: user = training, password = training2026
+ * - ผู้สอน (Trainer): ใช้ Username และ Password ที่ Admin สร้างให้เท่านั้น
+ */
 async function handleTrainerLoginSubmit(event) {
   event.preventDefault();
-  const empInput = document.getElementById('loginEmpIdInput');
+  const userInput = document.getElementById('loginEmpIdInput');
   const pwdInput = document.getElementById('loginPasswordInput');
   const errEl = document.getElementById('trainerLoginError');
   const btn = document.getElementById('trainerLoginSubmitBtn');
 
-  const empId = (empInput?.value || '').trim().toUpperCase();
+  const username = (userInput?.value || '').trim();
+  const usernameLower = username.toLowerCase();
   const pwd = (pwdInput?.value || '').trim();
 
   const showErr = (msg) => {
@@ -315,85 +387,327 @@ async function handleTrainerLoginSubmit(event) {
     }
   };
 
-  if (empId.length < 4) {
-    return showErr('กรุณากรอกรหัสพนักงานอย่างน้อย 4 ตัวอักษร/ตัวเลข');
-  }
-  if (!pwd) {
-    return showErr('กรุณากรอกรหัสผ่าน (4 ตัวท้ายของรหัสพนักงาน)');
+  if (!username || !pwd) {
+    return showErr('กรุณากรอก Username และ Password');
   }
 
   if (errEl) errEl.style.display = 'none';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '⏳ กำลังตรวจสอบสิทธิ์ผู้สอน...';
+    btn.textContent = '⏳ กำลังตรวจสอบสิทธิ์...';
   }
 
-  const expectedLast4 = empId.slice(-4);
   let trainerObj = null;
 
-  // ตรวจสอบกับ Google Sheets (ชีต Trainers) ก่อนหากเชื่อมต่อได้
-  if (appSettings.gasWebAppUrl) {
-    const res = await callGoogleScript({
-      action: 'trainerLogin',
-      employee_id: empId,
-      password: pwd
-    });
-    if (res && res.status === 'ok' && res.trainer) {
-      trainerObj = res.trainer;
-    } else if (res && res.status === 'error' && !String(res.message || '').includes('Unknown action')) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '🔐 เข้าสู่ระบบผู้สอน (Trainer Login)';
-      }
-      return showErr(res.message || 'รหัสพนักงานหรือรหัสผ่านไม่ถูกต้อง');
-    }
-  }
-
-  // Fallback ในเครื่องกรณีออฟไลน์หรือยังไม่ได้ redeploy Code.gs ใหม่
-  if (!trainerObj) {
-    if (pwd !== expectedLast4) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '🔐 เข้าสู่ระบบผู้สอน (Trainer Login)';
-      }
-      return showErr('รหัสผ่านไม่ถูกต้อง กรุณากรอก 4 ตัวท้ายของรหัสพนักงาน (' + expectedLast4.replace(/./g, '•') + ')');
-    }
+  // 1. ตรวจสอบ Master Admin (training / training2026)
+  if (usernameLower === MASTER_ADMIN_USERNAME && pwd === MASTER_ADMIN_PASSWORD) {
     trainerObj = {
-      employeeId: empId,
-      name: 'Trainer ' + empId,
-      department: 'Training / HRD',
-      defaultRoom: 'HANA-' + expectedLast4,
-      role: 'trainer'
+      username: MASTER_ADMIN_USERNAME,
+      employeeId: MASTER_ADMIN_USERNAME,
+      name: 'Training Admin (ผู้ดูแลระบบ)',
+      department: 'HRD / Training Center',
+      defaultRoom: 'HANA01',
+      role: 'admin'
     };
+    if (appSettings.gasWebAppUrl) {
+      callGoogleScript({ action: 'trainerLogin', username: username, password: pwd });
+    }
+  } else {
+    // 2. ตรวจสอบบัญชีผู้สอนที่ Admin กำหนดไว้ใน Google Sheets (TrainerAccounts)
+    let cloudChecked = false;
+    if (appSettings.gasWebAppUrl) {
+      const res = await callGoogleScript({
+        action: 'trainerLogin',
+        username: username,
+        password: pwd
+      });
+      if (res && res.status === 'ok' && res.trainer) {
+        trainerObj = res.trainer;
+        cloudChecked = true;
+      } else if (res && res.status === 'error' && !String(res.message || '').includes('Unknown action')) {
+        // กรณี Code.gs เวอร์ชันใหม่ตอบปฏิเสธชัดเจน (เช่น รหัสผิดหรือถูกระงับ)
+        // แต่เช็ก Local Cache เผื่อ Admin เพิ่งสร้างบัญชีบนเครื่องนี้แต่ยังไม่ได้ Deploy Code.gs ใหม่
+        const localAccounts = loadLocalTrainerAccounts();
+        const localHit = localAccounts.find(a =>
+          String(a.username || '').trim().toLowerCase() === usernameLower &&
+          String(a.password || '').trim() === pwd &&
+          a.active !== false
+        );
+        if (localHit && String(res.message || '').includes('4 ตัวท้าย')) {
+          // แปลว่าฝั่ง Apps Script ยังเป็น Code.gs เก่าอยู่ ให้ใช้บัญชีที่ Admin สร้างในเครื่องได้
+          trainerObj = {
+            username: localHit.username,
+            employeeId: localHit.username,
+            name: localHit.name || localHit.username,
+            department: localHit.department || 'Training / HRD',
+            defaultRoom: localHit.defaultRoom || 'HANA01',
+            role: localHit.role || 'trainer'
+          };
+        } else {
+          cloudChecked = true;
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = '🔐 เข้าสู่ระบบ (Sign In)';
+          }
+          return showErr(res.message || 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง (กรุณาติดต่อ Admin เพื่อขอรับบัญชีผู้สอน)');
+        }
+      }
+    }
+
+    // 3. Fallback ตรวจสอบบัญชีที่ Admin สร้างไว้ใน Local Storage (กรณีออฟไลน์หรือยังไม่ได้ Deploy Code.gs ใหม่)
+    if (!trainerObj && !cloudChecked) {
+      const localAccounts = loadLocalTrainerAccounts();
+      const hit = localAccounts.find(a => String(a.username || '').trim().toLowerCase() === usernameLower);
+      if (hit) {
+        if (hit.active === false) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = '🔐 เข้าสู่ระบบ (Sign In)';
+          }
+          return showErr('บัญชีผู้สอนนี้ถูกระงับการใช้งาน กรุณาติดต่อ Admin');
+        }
+        if (String(hit.password || '').trim() === pwd) {
+          trainerObj = {
+            username: hit.username,
+            employeeId: hit.username,
+            name: hit.name || hit.username,
+            department: hit.department || 'Training / HRD',
+            defaultRoom: hit.defaultRoom || 'HANA01',
+            role: hit.role || 'trainer'
+          };
+        }
+      }
+    }
   }
 
   if (btn) {
     btn.disabled = false;
-    btn.textContent = '🔐 เข้าสู่ระบบผู้สอน (Trainer Login)';
+    btn.textContent = '🔐 เข้าสู่ระบบ (Sign In)';
+  }
+
+  if (!trainerObj) {
+    return showErr('ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง (กรุณาติดต่อ Admin เพื่อกำหนด User และ Password)');
   }
 
   saveTrainerSession(trainerObj);
 
-  // สร้าง/ตรวจสอบห้องสอบประจำตัวของผู้สอนอัตโนมัติ (ไม่ชนกับผู้สอนท่านอื่น)
-  const autoRoom = String(trainerObj.defaultRoom || ('HANA-' + expectedLast4)).toUpperCase();
-  ensureRoomExistsInList(autoRoom, `ห้องสอบประจำตัว (${empId})`, trainerObj.department || 'Training / HRD');
+  const autoRoom = String(trainerObj.defaultRoom || 'HANA01').toUpperCase();
+  ensureRoomExistsInList(autoRoom, `ห้องสอบของ ${trainerObj.name || trainerObj.username}`, trainerObj.department || 'Training / HRD');
   appSettings.roomCode = autoRoom;
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
   updateRoomBadges();
   renderRoomsManagement();
 
   showTrainerLoginGate(false);
+  switchTab('launch');
   pullAllDataFromGoogleSheets(false);
-  showToast(`👋 ยินดีต้อนรับผู้สอน ${empId} (ห้องสอบประจำตัว: ${autoRoom})`);
+  if (isCurrentUserAdmin()) {
+    refreshTrainerAccountsFromCloud();
+  }
+  showToast(
+    isCurrentUserAdmin()
+      ? `👑 ยินดีต้อนรับ Admin (${trainerObj.username}) — สามารถจัดการบัญชีผู้สอนได้ที่เมนู "👑 จัดการผู้สอน"`
+      : `👋 ยินดีต้อนรับผู้สอน ${trainerObj.name || trainerObj.username} (ห้องสอบ: ${autoRoom})`
+  );
 }
 
 function logoutTrainer() {
-  if (!confirm('ต้องการออกจากระบบผู้สอนใช่หรือไม่?')) return;
+  if (!confirm('ต้องการออกจากระบบใช่หรือไม่?')) return;
   saveTrainerSession(null);
   const pwdEl = document.getElementById('loginPasswordInput');
   if (pwdEl) pwdEl.value = '';
+  switchTab('launch');
   showTrainerLoginGate(true);
   showToast('ออกจากระบบเรียบร้อยแล้ว');
+}
+
+// ================= ADMIN TRAINER ACCOUNT MANAGEMENT =================
+async function refreshTrainerAccountsFromCloud() {
+  if (!appSettings.gasWebAppUrl) {
+    renderAdminUsersTable();
+    return;
+  }
+  const res = await callGoogleScript({ action: 'getTrainerAccounts' });
+  if (res && res.status === 'ok' && Array.isArray(res.accounts)) {
+    saveLocalTrainerAccounts(res.accounts);
+  }
+  renderAdminUsersTable();
+}
+
+function renderAdminUsersTable() {
+  const container = document.getElementById('adminUsersTableContainer');
+  const countEl = document.getElementById('adminUsersCount');
+  if (!container) return;
+
+  const accounts = loadLocalTrainerAccounts();
+  if (countEl) countEl.textContent = accounts.length;
+
+  container.innerHTML = `
+    <table class="admin-users-table">
+      <thead>
+        <tr>
+          <th>Username</th>
+          <th>Password</th>
+          <th>ชื่อ-นามสกุลผู้สอน</th>
+          <th>แผนก</th>
+          <th>ห้องสอบประจำตัว</th>
+          <th>สิทธิ์ (Role)</th>
+          <th>สถานะ</th>
+          <th style="text-align:right;">จัดการ</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${accounts.map(acc => {
+          const uKey = String(acc.username || '').toLowerCase();
+          const isMaster = uKey === MASTER_ADMIN_USERNAME;
+          const showPwd = Boolean(adminVisiblePasswordRows[uKey]);
+          const maskedPwd = showPwd ? escapeHtml(acc.password || '') : '••••••••';
+          return `
+            <tr>
+              <td><code style="font-weight:700;color:#1e3a8a;background:#eff6ff;padding:3px 7px;border-radius:5px;">${escapeHtml(acc.username)}</code></td>
+              <td>
+                <span style="font-family:monospace;font-weight:600;">${maskedPwd}</span>
+                <button type="button" onclick="toggleAdminRowPassword('${escapeHtml(acc.username)}')" style="background:none;border:none;cursor:pointer;margin-left:4px;font-size:0.85rem;" title="แสดง/ซ่อนรหัสผ่าน">👁</button>
+              </td>
+              <td style="font-weight:600;">${escapeHtml(acc.name || acc.username)}</td>
+              <td>${escapeHtml(acc.department || '-')}</td>
+              <td><span class="soc-code-pill">${escapeHtml(acc.defaultRoom || 'HANA01')}</span></td>
+              <td>
+                ${acc.role === 'admin'
+                  ? '<span class="soc-code-pill" style="background:#fef3c7;color:#92400e;">👑 Admin</span>'
+                  : '<span class="soc-code-pill" style="background:#e0f2fe;color:#0369a1;">👨‍🏫 Trainer</span>'}
+              </td>
+              <td>
+                ${acc.active !== false
+                  ? '<span class="soc-code-pill" style="background:#dcfce7;color:#166534;">● ใช้งานอยู่</span>'
+                  : '<span class="soc-code-pill" style="background:#fee2e2;color:#b91c1c;">✕ ระงับสิทธิ์</span>'}
+              </td>
+              <td style="text-align:right;white-space:nowrap;">
+                ${isMaster
+                  ? '<span style="font-size:0.76rem;color:#64748b;">บัญชีหลัก (Master Admin)</span>'
+                  : `
+                    <button type="button" class="btn-outline" style="padding:4px 9px;font-size:0.78rem;" onclick="editAdminTrainerAccount('${escapeHtml(acc.username)}')">✏️ แก้ไข</button>
+                    <button type="button" class="btn-outline" style="padding:4px 9px;font-size:0.78rem;" onclick="toggleAdminTrainerActive('${escapeHtml(acc.username)}')">${acc.active !== false ? '🚫 ระงับ' : '✅ เปิดใช้'}</button>
+                    <button type="button" class="btn-outline" style="padding:4px 8px;font-size:0.78rem;color:#dc2626;" onclick="deleteAdminTrainerAccount('${escapeHtml(acc.username)}')">🗑</button>
+                  `}
+              </td>
+            </tr>
+          `;
+        }).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function toggleAdminRowPassword(username) {
+  const key = String(username || '').toLowerCase();
+  adminVisiblePasswordRows[key] = !adminVisiblePasswordRows[key];
+  renderAdminUsersTable();
+}
+
+function resetAdminTrainerForm() {
+  const form = document.getElementById('adminTrainerAccountForm');
+  if (form) form.reset();
+  const uEl = document.getElementById('adminUserUsername');
+  if (uEl) uEl.readOnly = false;
+  const heading = document.getElementById('adminUserFormHeading');
+  if (heading) heading.textContent = '➕ เพิ่ม / แก้ไขบัญชีผู้สอน';
+}
+
+function editAdminTrainerAccount(username) {
+  const accounts = loadLocalTrainerAccounts();
+  const acc = accounts.find(a => String(a.username || '').toLowerCase() === String(username || '').toLowerCase());
+  if (!acc) return;
+  document.getElementById('adminUserUsername').value = acc.username;
+  document.getElementById('adminUserUsername').readOnly = true;
+  document.getElementById('adminUserPassword').value = acc.password || '';
+  document.getElementById('adminUserName').value = acc.name || '';
+  document.getElementById('adminUserDept').value = acc.department || '';
+  document.getElementById('adminUserRoom').value = acc.defaultRoom || '';
+  document.getElementById('adminUserRole').value = acc.role || 'trainer';
+  const heading = document.getElementById('adminUserFormHeading');
+  if (heading) heading.textContent = `✏️ แก้ไขบัญชีผู้สอน: ${acc.username}`;
+  document.getElementById('adminUserPassword')?.focus();
+}
+
+async function saveAdminTrainerAccount(event) {
+  event.preventDefault();
+  if (!isCurrentUserAdmin()) return showToast('เฉพาะ Admin เท่านั้นที่สามารถจัดการบัญชีผู้สอนได้');
+
+  const username = (document.getElementById('adminUserUsername')?.value || '').trim();
+  const password = (document.getElementById('adminUserPassword')?.value || '').trim();
+  const name = (document.getElementById('adminUserName')?.value || '').trim() || username;
+  const department = (document.getElementById('adminUserDept')?.value || '').trim() || 'Training / HRD';
+  const rawRoom = (document.getElementById('adminUserRoom')?.value || '').trim().toUpperCase().replace(/\s+/g, '-');
+  const defaultRoom = rawRoom || ('HANA-' + username.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().substring(0, 8));
+  const role = document.getElementById('adminUserRole')?.value || 'trainer';
+
+  if (!username || !password) {
+    return showToast('กรุณากรอก Username และ Password ให้ครบถ้วน');
+  }
+
+  const accounts = loadLocalTrainerAccounts();
+  const idx = accounts.findIndex(a => String(a.username || '').toLowerCase() === username.toLowerCase());
+  const accObj = {
+    username: username,
+    password: password,
+    name: name,
+    department: department,
+    defaultRoom: defaultRoom,
+    role: username.toLowerCase() === MASTER_ADMIN_USERNAME ? 'admin' : role,
+    active: idx !== -1 ? accounts[idx].active !== false : true,
+    createdAt: idx !== -1 ? (accounts[idx].createdAt || new Date().toISOString()) : new Date().toISOString(),
+    lastLogin: idx !== -1 ? (accounts[idx].lastLogin || '') : ''
+  };
+
+  if (idx !== -1) accounts[idx] = accObj;
+  else accounts.push(accObj);
+
+  saveLocalTrainerAccounts(accounts);
+  ensureRoomExistsInList(defaultRoom, `ห้องสอบของ ${name}`, department);
+  renderAdminUsersTable();
+  renderRoomsManagement();
+  resetAdminTrainerForm();
+
+  if (appSettings.gasWebAppUrl) {
+    const res = await callGoogleScript({ action: 'saveTrainerAccount', account: accObj });
+    if (res && res.status === 'ok' && Array.isArray(res.accounts)) {
+      saveLocalTrainerAccounts(res.accounts);
+      renderAdminUsersTable();
+    }
+  }
+  showToast(`✅ บันทึกบัญชีผู้สอน "${username}" (ห้อง: ${defaultRoom}) เรียบร้อยแล้ว!`);
+}
+
+async function toggleAdminTrainerActive(username) {
+  if (!isCurrentUserAdmin()) return;
+  if (String(username).toLowerCase() === MASTER_ADMIN_USERNAME) return;
+  const accounts = loadLocalTrainerAccounts();
+  const acc = accounts.find(a => String(a.username || '').toLowerCase() === String(username).toLowerCase());
+  if (!acc) return;
+  acc.active = acc.active === false;
+  saveLocalTrainerAccounts(accounts);
+  renderAdminUsersTable();
+  if (appSettings.gasWebAppUrl) {
+    await callGoogleScript({ action: 'saveTrainerAccount', account: acc });
+  }
+  showToast(acc.active ? `✅ เปิดใช้งานบัญชี "${acc.username}" แล้ว` : `🚫 ระงับสิทธิ์บัญชี "${acc.username}" แล้ว`);
+}
+
+async function deleteAdminTrainerAccount(username) {
+  if (!isCurrentUserAdmin()) return;
+  if (String(username).toLowerCase() === MASTER_ADMIN_USERNAME) {
+    return showToast('ไม่สามารถลบบัญชี Master Admin ได้');
+  }
+  if (!confirm(`ต้องการลบบัญชีผู้สอน "${username}" ใช่หรือไม่?`)) return;
+  let accounts = loadLocalTrainerAccounts();
+  accounts = accounts.filter(a => String(a.username || '').toLowerCase() !== String(username).toLowerCase());
+  saveLocalTrainerAccounts(accounts);
+  renderAdminUsersTable();
+  if (appSettings.gasWebAppUrl) {
+    await callGoogleScript({ action: 'deleteTrainerAccount', username: username });
+  }
+  showToast(`🗑 ลบบัญชีผู้สอน "${username}" เรียบร้อยแล้ว`);
 }
 
 // ================= INITIALIZATION =================
@@ -442,10 +756,12 @@ window.addEventListener('DOMContentLoaded', async () => {
     toggleStudentPortalMode(true);
     // ดึงข้อสอบล่าสุดของห้องนั้นจาก Google Sheets ทันทีที่เปิดหน้ามือถือ
     await syncStudentRoomSessionFromCloud(appSettings.roomCode);
-  } else if (currentTrainer && currentTrainer.employeeId) {
+  } else if (currentTrainer && (currentTrainer.username || currentTrainer.employeeId)) {
     showTrainerLoginGate(false);
-    // ถ้าเปิดหน้าผู้คุมสอบและล็อกอินแล้ว ให้ซิงค์ชุดข้อสอบและห้องสอบกับ Google Sheets อัตโนมัติ
     pullAllDataFromGoogleSheets(false);
+    if (isCurrentUserAdmin()) {
+      refreshTrainerAccountsFromCloud();
+    }
   } else {
     // แสดงหน้า Login สำหรับผู้สอนก่อนเข้าใช้งาน
     showTrainerLoginGate(true);
@@ -612,8 +928,8 @@ function updateStudentDetectedQuizBanner() {
   const nameLabel = document.getElementById('stuNameLabel');
   if (nameLabel) {
     nameLabel.textContent = cfg.requireNames === false
-      ? 'รหัสพนักงาน และ ชื่อ - นามสกุล (ไม่บังคับ)'
-      : 'รหัสพนักงาน และ ชื่อ - นามสกุล (Employee ID & Name) *';
+      ? 'รหัสประจำตัวพนักงาน (ไม่บังคับ)'
+      : 'รหัสประจำตัวพนักงาน (Employee ID) *';
   }
   const teamGroup = document.getElementById('stuTeamSelectGroup');
   if (teamGroup) {
@@ -740,6 +1056,10 @@ function updateDbStatusIndicator() {
 
 // ================= NAVIGATION & TABS =================
 function switchTab(tabName) {
+  if (tabName === 'users' && !isCurrentUserAdmin()) {
+    showToast('🔒 เฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่เข้าถึงหน้าจัดการผู้สอนได้');
+    return;
+  }
   document.querySelectorAll('.nav-tab').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
   });
@@ -756,14 +1076,18 @@ function switchTab(tabName) {
     updateRoomBadges();
     renderRoomsManagement();
   }
+  if (tabName === 'users') {
+    renderAdminUsersTable();
+    refreshTrainerAccountsFromCloud();
+  }
 }
 
 function toggleStudentPortalMode(forceStudent) {
   const isCurrentlyStudent = document.getElementById('view-student').classList.contains('active');
   const goStudent = forceStudent !== undefined ? forceStudent : !isCurrentlyStudent;
 
-  // หากผู้เข้าสอบกด "กลับหน้าผู้สอน" แต่ยังไม่ได้ล็อกอินเป็นผู้สอน ให้แสดงหน้า Trainer Login
-  if (!goStudent && (!currentTrainer || !currentTrainer.employeeId)) {
+  // หากผู้เข้าสอบกด "กลับหน้าผู้สอน" แต่ยังไม่ได้ล็อกอินเป็นผู้สอน ให้แสดงหน้า Login
+  if (!goStudent && (!currentTrainer || !(currentTrainer.username || currentTrainer.employeeId))) {
     showTrainerLoginGate(true);
     return;
   }
@@ -778,6 +1102,8 @@ function toggleStudentPortalMode(forceStudent) {
     document.getElementById('studentRoomBadge').textContent = 'ROOM: ' + appSettings.roomCode;
     populateRoomsDatalist();
     updateStudentDetectedQuizBanner();
+    // โหลดฐานข้อมูลรายชื่อพนักงานรอไว้เบื้องหลัง เพื่อให้พิมพ์รหัสแล้วขึ้นชื่อทันที
+    loadEmployeeDirectory();
   } else {
     switchTab('live');
   }
@@ -2794,19 +3120,284 @@ async function syncStudentRoomSessionFromCloud(roomCode) {
   return false;
 }
 
+// ================= EMPLOYEE DIRECTORY AUTO-LOOKUP (GOOGLE SHEET) =================
+function parseEmployeeMatrixClient(rows) {
+  if (!Array.isArray(rows) || rows.length < 2) return [];
+  const headers = rows[0].map(h => String(h || '').trim());
+  const lowerHeaders = headers.map(h => h.toLowerCase());
+
+  let idCol = -1, prefixCol = -1, fullNameCol = -1, firstNameCol = -1, lastNameCol = -1, deptCol = -1;
+  lowerHeaders.forEach((h, i) => {
+    if (idCol === -1 && /(รหัสพนักงาน|รหัสประจำตัว|emp[\s._-]?id|employee[\s._-]?id|emp[\s._-]?code|badge|รหัส$|code$|^id$)/i.test(h)) idCol = i;
+    if (prefixCol === -1 && /(คำนำหน้า|title|prefix)/i.test(h)) prefixCol = i;
+    if (fullNameCol === -1 && /(ชื่อ[\s-]*นามสกุล|ชื่อ[\s-]*สกุล|full[\s_-]?name|emp[\s_-]?name|employee[\s_-]?name|thai[\s_-]?name|^name$)/i.test(h)) fullNameCol = i;
+    if (firstNameCol === -1 && /(^ชื่อ$|ชื่อจริง|first[\s_-]?name)/i.test(h)) firstNameCol = i;
+    if (lastNameCol === -1 && /(นามสกุล|สกุล|last[\s_-]?name|surname)/i.test(h)) lastNameCol = i;
+    if (deptCol === -1 && /(แผนก|ฝ่าย|หน่วยงาน|section|dept|department|line)/i.test(h)) deptCol = i;
+  });
+
+  if (idCol === -1) {
+    idCol = /^(ลำดับ|no\.?|#)$/i.test(lowerHeaders[0] || '') ? 1 : 0;
+  }
+  if (fullNameCol === -1 && firstNameCol === -1) {
+    fullNameCol = idCol + 1;
+  }
+
+  const out = [];
+  for (let r = 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    const rawId = String(row[idCol] ?? '').trim();
+    if (!rawId) continue;
+
+    let fullName = '';
+    if (fullNameCol !== -1 && row[fullNameCol]) {
+      const pfx = (prefixCol !== -1 && prefixCol !== fullNameCol && row[prefixCol]) ? String(row[prefixCol]).trim() : '';
+      const nm = String(row[fullNameCol]).trim();
+      fullName = (pfx && !nm.startsWith(pfx)) ? (pfx + ' ' + nm) : nm;
+      if (lastNameCol !== -1 && lastNameCol !== fullNameCol && row[lastNameCol]) {
+        const ln = String(row[lastNameCol]).trim();
+        if (ln && !fullName.includes(ln)) fullName += ' ' + ln;
+      }
+    } else {
+      const parts = [];
+      if (prefixCol !== -1 && row[prefixCol]) parts.push(String(row[prefixCol]).trim());
+      if (firstNameCol !== -1 && row[firstNameCol]) parts.push(String(row[firstNameCol]).trim());
+      if (lastNameCol !== -1 && row[lastNameCol]) parts.push(String(row[lastNameCol]).trim());
+      fullName = parts.join(' ').trim();
+    }
+    if (!fullName) continue;
+    const dept = (deptCol !== -1 && row[deptCol]) ? String(row[deptCol]).trim() : '';
+    out.push({
+      employeeId: rawId,
+      fullName: fullName.replace(/\s+/g, ' ').trim(),
+      department: dept
+    });
+  }
+  return out;
+}
+
+async function loadEmployeeDirectory(forceReload = false) {
+  if (!forceReload && Array.isArray(employeeDirectoryCache) && employeeDirectoryCache.length > 0) {
+    return employeeDirectoryCache;
+  }
+  if (!forceReload && employeeDirectoryLoadingPromise) {
+    return await employeeDirectoryLoadingPromise;
+  }
+
+  employeeDirectoryLoadingPromise = (async () => {
+    // 1. พยายามดึงผ่าน Google Apps Script (อ่านได้แม้ไฟล์ Google Sheet เป็นส่วนตัวของเจ้าของบัญชี)
+    if (appSettings.gasWebAppUrl) {
+      try {
+        const res = await callGoogleScript({ action: 'getEmployeeDirectory' });
+        if (res && res.status === 'ok' && Array.isArray(res.employees) && res.employees.length > 0) {
+          employeeDirectoryCache = res.employees;
+          return employeeDirectoryCache;
+        }
+      } catch (e) {}
+    }
+
+    // 2. Fallback ดึงตรงจาก Google Sheets public CSV endpoint (หากแชร์ไฟล์เป็น Anyone with link)
+    try {
+      const csvUrl = `https://docs.google.com/spreadsheets/d/${EMPLOYEE_DIRECTORY_SPREADSHEET_ID}/gviz/tq?tqx=out:csv&gid=0`;
+      const resp = await fetch(csvUrl);
+      if (resp.ok) {
+        const csvText = await resp.text();
+        if (csvText && !csvText.trim().startsWith('<!DOCTYPE') && window.XLSX) {
+          const wb = XLSX.read(csvText, { type: 'string', raw: true });
+          const sheet = wb.Sheets[wb.SheetNames[0]];
+          const aoa = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: '' });
+          const parsed = parseEmployeeMatrixClient(aoa);
+          if (parsed.length > 0) {
+            employeeDirectoryCache = parsed;
+            return employeeDirectoryCache;
+          }
+        }
+      }
+    } catch (e) {}
+
+    return employeeDirectoryCache || [];
+  })();
+
+  const result = await employeeDirectoryLoadingPromise;
+  employeeDirectoryLoadingPromise = null;
+  return result;
+}
+
+function findEmployeeInList(list, rawEmpId) {
+  const target = String(rawEmpId || '').trim();
+  if (!target || !Array.isArray(list)) return null;
+  const targetUpper = target.toUpperCase();
+  const targetNoZero = targetUpper.replace(/^0+/, '');
+  for (let i = 0; i < list.length; i++) {
+    const emp = list[i];
+    const eidUpper = String(emp.employeeId || '').trim().toUpperCase();
+    const eidNoZero = eidUpper.replace(/^0+/, '');
+    if (eidUpper === targetUpper || (targetNoZero && eidNoZero === targetNoZero)) {
+      return emp;
+    }
+  }
+  return null;
+}
+
+function handleStudentEmpIdInput() {
+  const rawId = (document.getElementById('stuEmpIdInput')?.value || '').trim();
+  const box = document.getElementById('stuAutoNameBox');
+  const hiddenName = document.getElementById('stuNameInput');
+  const manualWrap = document.getElementById('stuManualNameWrap');
+
+  currentResolvedEmployee = null;
+  if (hiddenName) hiddenName.value = '';
+  if (manualWrap) manualWrap.style.display = 'none';
+
+  if (employeeLookupDebounceTimer) {
+    clearTimeout(employeeLookupDebounceTimer);
+    employeeLookupDebounceTimer = null;
+  }
+
+  if (!rawId) {
+    if (box) box.style.display = 'none';
+    return;
+  }
+
+  // หากมีแคชอยู่แล้วให้ค้นหาและแสดงชื่อทันทีแบบ Real-time
+  if (Array.isArray(employeeDirectoryCache) && employeeDirectoryCache.length > 0) {
+    const instant = findEmployeeInList(employeeDirectoryCache, rawId);
+    if (instant) {
+      applyResolvedEmployeeUI(instant);
+      return;
+    }
+  }
+
+  if (rawId.length >= 4) {
+    if (box) {
+      box.className = 'stu-auto-name-box loading';
+      box.style.display = 'block';
+      box.innerHTML = '⏳ กำลังค้นหารายชื่อพนักงานจากฐานข้อมูล...';
+    }
+    employeeLookupDebounceTimer = setTimeout(() => {
+      lookupStudentEmployeeNow();
+    }, 320);
+  } else if (box) {
+    box.style.display = 'none';
+  }
+}
+
+function applyResolvedEmployeeUI(emp) {
+  currentResolvedEmployee = emp;
+  const hiddenName = document.getElementById('stuNameInput');
+  const box = document.getElementById('stuAutoNameBox');
+  const manualWrap = document.getElementById('stuManualNameWrap');
+  if (manualWrap) manualWrap.style.display = 'none';
+  const displayFull = `${emp.employeeId} ${emp.fullName}`.trim();
+  if (hiddenName) hiddenName.value = displayFull;
+  if (box) {
+    box.className = 'stu-auto-name-box found';
+    box.style.display = 'block';
+    box.innerHTML = `
+      <div style="font-size:0.78rem;font-weight:700;color:#15803d;margin-bottom:2px;">✅ พบรายชื่อพนักงานอัตโนมัติ</div>
+      <div style="font-size:1.02rem;font-weight:800;color:#14532d;">${escapeHtml(displayFull)}</div>
+      ${emp.department ? `<div style="font-size:0.78rem;color:#166534;margin-top:2px;">แผนก/สังกัด: ${escapeHtml(emp.department)}</div>` : ''}
+    `;
+  }
+}
+
+function enableManualStudentNameInput() {
+  const manualWrap = document.getElementById('stuManualNameWrap');
+  if (manualWrap) {
+    manualWrap.style.display = 'block';
+    document.getElementById('stuManualNameInput')?.focus();
+  }
+}
+
+async function lookupStudentEmployeeNow() {
+  const rawId = (document.getElementById('stuEmpIdInput')?.value || '').trim();
+  const box = document.getElementById('stuAutoNameBox');
+  if (!rawId) {
+    if (box) box.style.display = 'none';
+    return null;
+  }
+
+  if (box) {
+    box.className = 'stu-auto-name-box loading';
+    box.style.display = 'block';
+    box.innerHTML = '⏳ กำลังค้นหารายชื่อพนักงานจากฐานข้อมูล Google Sheet...';
+  }
+
+  // 1. ค้นหาจาก Directory Cache (หรือโหลด Directory เข้ามา)
+  const dir = await loadEmployeeDirectory();
+  let found = findEmployeeInList(dir, rawId);
+
+  // 2. หากยังไม่พบและเชื่อม Apps Script อยู่ ลองเรียก lookupEmployee ตรงอีกรอบ
+  if (!found && appSettings.gasWebAppUrl) {
+    try {
+      const res = await callGoogleScript({ action: 'lookupEmployee', employee_id: rawId });
+      if (res && res.status === 'ok' && res.found) {
+        found = {
+          employeeId: res.employeeId || rawId,
+          fullName: res.fullName || '',
+          department: res.department || ''
+        };
+      }
+    } catch (e) {}
+  }
+
+  // ตรวจสอบว่าผู้ใช้ไม่ได้เปลี่ยนช่องรหัสระหว่างรอ
+  const latestVal = (document.getElementById('stuEmpIdInput')?.value || '').trim();
+  if (latestVal !== rawId) return null;
+
+  if (found) {
+    applyResolvedEmployeeUI(found);
+    return found;
+  }
+
+  currentResolvedEmployee = null;
+  const hiddenName = document.getElementById('stuNameInput');
+  if (hiddenName) hiddenName.value = '';
+  if (box) {
+    box.className = 'stu-auto-name-box not-found';
+    box.style.display = 'block';
+    box.innerHTML = `
+      <div style="font-weight:700;">⚠️ ไม่พบรหัสพนักงาน "${escapeHtml(rawId)}" ในฐานข้อมูล</div>
+      <div style="font-size:0.78rem;margin-top:3px;">
+        กรุณาตรวจสอบตัวเลขรหัสพนักงานอีกครั้ง
+        <a href="javascript:void(0)" onclick="enableManualStudentNameInput()" style="color:#0369a1;font-weight:700;text-decoration:underline;margin-left:6px;">หรือคลิกเพื่อกรอกชื่อเอง (พนักงานใหม่)</a>
+      </div>
+    `;
+  }
+  return null;
+}
+
 async function studentEnterRoom() {
   const room = document.getElementById('stuRoomInput').value.trim().toUpperCase();
-  let name = document.getElementById('stuNameInput').value.trim();
+  const empId = (document.getElementById('stuEmpIdInput')?.value || '').trim();
 
   if (!room) return showToast('กรุณากรอกรหัสห้องสอบ (Room Name)');
 
   const joinBtn = document.getElementById('stuJoinBtn');
   if (joinBtn) {
     joinBtn.disabled = true;
-    joinBtn.textContent = '⏳ กำลังโหลดชุดข้อสอบของห้อง ' + room + '...';
+    joinBtn.textContent = '⏳ กำลังตรวจสอบรายชื่อและโหลดข้อสอบห้อง ' + room + '...';
   }
 
   await syncStudentRoomSessionFromCloud(room);
+
+  const session = appState.activeSession;
+  const cfg = session?.settings || {};
+
+  // ค้นหาชื่อพนักงานอัตโนมัติจากรหัสพนักงานหากยังไม่ได้ดึงชื่อ
+  let name = (document.getElementById('stuNameInput')?.value || '').trim();
+  if (empId && !currentResolvedEmployee) {
+    const lookedUp = await lookupStudentEmployeeNow();
+    if (lookedUp) {
+      name = `${lookedUp.employeeId} ${lookedUp.fullName}`.trim();
+    }
+  }
+  if (!name && empId) {
+    const manualName = (document.getElementById('stuManualNameInput')?.value || '').trim();
+    if (manualName) {
+      name = `${empId} ${manualName}`.trim();
+    }
+  }
 
   if (joinBtn) {
     joinBtn.disabled = false;
@@ -2816,7 +3407,6 @@ async function studentEnterRoom() {
   ensureRoomExistsInList(room);
   appSettings.roomCode = room;
 
-  const session = appState.activeSession;
   if (!session || session.status === 'finished' || session.status === 'cleared') {
     return showToast('ขณะนี้ยังไม่มีข้อสอบที่เปิดสอบในห้องนี้ กรุณารอผู้คุมสอบกด Launch');
   }
@@ -2824,11 +3414,14 @@ async function studentEnterRoom() {
     return showToast('ผู้คุมสอบหยุดรับคำตอบชั่วคราว กรุณารอสักครู่');
   }
 
-  const cfg = session.settings || {};
-
-  // ตรวจสอบ Require Names
-  if (cfg.requireNames !== false && !name) {
-    return showToast('กรุณากรอกรหัสพนักงาน และ ชื่อ-นามสกุลของคุณ');
+  // ตรวจสอบ Require Names / Employee ID
+  if (cfg.requireNames !== false) {
+    if (!empId) {
+      return showToast('กรุณากรอกรหัสประจำตัวพนักงานของคุณ');
+    }
+    if (!name) {
+      return showToast('ไม่พบรหัสพนักงานนี้ในฐานข้อมูล กรุณาตรวจสอบรหัสพนักงานหรือกดกรอกชื่อเอง');
+    }
   }
   if (!name) {
     const anonNum = getResponsesForSession(session).length + 1;
@@ -3287,7 +3880,17 @@ function finishStudentExam() {
 
 function studentResetToLogin() {
   stopStudentExamGuards();
-  document.getElementById('stuNameInput').value = '';
+  currentResolvedEmployee = null;
+  const empEl = document.getElementById('stuEmpIdInput');
+  if (empEl) empEl.value = '';
+  const nameEl = document.getElementById('stuNameInput');
+  if (nameEl) nameEl.value = '';
+  const manualEl = document.getElementById('stuManualNameInput');
+  if (manualEl) manualEl.value = '';
+  const manualWrap = document.getElementById('stuManualNameWrap');
+  if (manualWrap) manualWrap.style.display = 'none';
+  const box = document.getElementById('stuAutoNameBox');
+  if (box) box.style.display = 'none';
   document.getElementById('studentDoneStep').style.display = 'none';
   document.getElementById('studentQuizStep').style.display = 'none';
   document.getElementById('studentLoginStep').style.display = 'block';
