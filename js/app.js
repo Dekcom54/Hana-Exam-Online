@@ -57,6 +57,7 @@ function getDefaultRooms() {
       code: 'THANAT01',
       name: 'แบบวัดผลการปฐมนิเทศพนักงานรายวัน',
       department: 'new employee',
+      ownerEmpId: 'training',
       createdAt: now,
       updatedAt: now
     },
@@ -64,6 +65,7 @@ function getDefaultRooms() {
       code: 'BASICCHANA',
       name: 'ห้องสอบพื้นฐาน Hana (Basic Hana Training)',
       department: 'HRD / Training Center',
+      ownerEmpId: 'training',
       createdAt: now,
       updatedAt: now
     },
@@ -71,6 +73,7 @@ function getDefaultRooms() {
       code: 'LINUS2X-QA',
       name: 'ห้องสอบ Inspection for LINUS2X Product',
       department: 'Production / QA Inspection',
+      ownerEmpId: 'training',
       createdAt: now,
       updatedAt: now
     },
@@ -78,6 +81,7 @@ function getDefaultRooms() {
       code: 'HANA-ESD01',
       name: 'ห้องสอบมาตรฐานความปลอดภัยและ ESD',
       department: 'Engineering / Safety',
+      ownerEmpId: 'training',
       createdAt: now,
       updatedAt: now
     }
@@ -118,6 +122,7 @@ function getOrientation25Quiz() {
     id: 'QUIZ_HANA_ORIENT_25',
     title: 'แบบวัดผลการปฐมนิเทศ พนักงานรายวัน 25 ข้อ',
     subject: 'HRD / ทั่วไป',
+    createdBy: 'training',
     shareCode: 'HANA-269251',
     createdAt: '2026-11-17T08:00:00.000Z',
     updatedAt: '2026-11-17T08:00:00.000Z',
@@ -147,6 +152,7 @@ function getInitialSeedState() {
         id: thaiQuizId,
         title: 'แบบทดสอบพื้นฐานอิเล็กทรอนิกส์และ ESD (Hana Basic Electronics)',
         subject: 'วิศวกรรมไฟฟ้า / อิเล็กทรอนิกส์',
+        createdBy: 'training',
         shareCode: 'HANA-889201',
         createdAt: '2026-11-16T08:30:00.000Z',
         updatedAt: '2026-11-16T08:30:00.000Z',
@@ -186,6 +192,7 @@ function getInitialSeedState() {
       roomCode: 'THANAT01',
       quizId: orientQuiz.id,
       quizTitle: orientQuiz.title,
+      trainerUsername: 'training',
       activityType: 'quiz',
       status: 'active',
       settings: {
@@ -321,6 +328,73 @@ function isCurrentUserAdmin() {
   return Boolean(currentTrainer && String(currentTrainer.role || '').toLowerCase() === 'admin');
 }
 
+function getCurrentTrainerUsername() {
+  return String(currentTrainer?.username || currentTrainer?.employeeId || '').trim();
+}
+
+function sameTrainerId(a, b) {
+  const sA = String(a || '').trim().toLowerCase();
+  const sB = String(b || '').trim().toLowerCase();
+  if (!sA || !sB) return false;
+  if (sA === sB) return true;
+  if (/^\d+$/.test(sA) && /^\d+$/.test(sB)) {
+    return (sA.replace(/^0+/, '') || '0') === (sB.replace(/^0+/, '') || '0');
+  }
+  return false;
+}
+
+function getVisibleRooms() {
+  const allRooms = Array.isArray(appState.rooms) ? appState.rooms : [];
+  if (!currentTrainer || isCurrentUserAdmin()) return allRooms;
+  const myUser = getCurrentTrainerUsername();
+  const myDefaultRoom = String(currentTrainer.defaultRoom || '').trim().toUpperCase();
+  return allRooms.filter(rm => {
+    if (!rm) return false;
+    const owner = String(rm.ownerEmpId || '').trim();
+    const code = String(rm.code || '').trim().toUpperCase();
+    return sameTrainerId(owner, myUser) || (myDefaultRoom && code === myDefaultRoom);
+  });
+}
+
+function getVisibleQuizzes() {
+  const allQuizzes = Array.isArray(appState.quizzes) ? appState.quizzes : [];
+  if (!currentTrainer || isCurrentUserAdmin()) return allQuizzes;
+  const myUser = getCurrentTrainerUsername();
+  return allQuizzes.filter(q => {
+    if (!q) return false;
+    return sameTrainerId(q.createdBy, myUser);
+  });
+}
+
+function isSessionVisibleToCurrentTrainer(session) {
+  if (!session) return false;
+  if (!currentTrainer || isCurrentUserAdmin()) return true;
+  const myUser = getCurrentTrainerUsername();
+  const sessOwner = String(session.trainerUsername || '').trim();
+  if (sessOwner) return sameTrainerId(sessOwner, myUser);
+  const myRoomCodes = new Set(getVisibleRooms().map(r => String(r.code || '').toUpperCase()));
+  const sessRoom = String(session.roomCode || '').toUpperCase();
+  if (!myRoomCodes.has(sessRoom)) return false;
+  const quiz = (appState.quizzes || []).find(q => q.id === session.quizId);
+  if (quiz && quiz.createdBy && !sameTrainerId(quiz.createdBy, myUser)) {
+    return false;
+  }
+  return true;
+}
+
+function getVisibleReports() {
+  const allReports = Array.isArray(appState.reports) ? appState.reports : [];
+  if (!currentTrainer || isCurrentUserAdmin()) return allReports;
+  const myUser = getCurrentTrainerUsername();
+  const myRoomCodes = new Set(getVisibleRooms().map(r => String(r.code || '').toUpperCase()));
+  return allReports.filter(rp => {
+    if (!rp) return false;
+    const owner = String(rp.createdBy || '').trim();
+    if (owner) return sameTrainerId(owner, myUser);
+    return myRoomCodes.has(String(rp.roomCode || '').toUpperCase());
+  });
+}
+
 function updateTrainerNavbarBadge() {
   const empEl = document.getElementById('navTrainerEmpId');
   const pillEl = document.getElementById('trainerUserPill');
@@ -416,29 +490,47 @@ async function handleTrainerLoginSubmit(event) {
     // 2. ตรวจสอบบัญชีผู้สอนที่ Admin กำหนดไว้ใน Google Sheets (TrainerAccounts)
     let cloudChecked = false;
     if (appSettings.gasWebAppUrl) {
-      const res = await callGoogleScript({
+      let res = await callGoogleScript({
         action: 'trainerLogin',
         username: username,
         password: pwd
       });
+      // กรณีรหัสพนักงานขึ้นต้นด้วย 0 (เช่น 056894) แต่ฝั่ง Sheet เดิมเก็บแบบตัด 0 (56894) ให้ลองจับคู่แบบตัด 0 อัตโนมัติและคงชื่อ 056894 ไว้
+      if ((!res || res.status !== 'ok') && /^0\d+$/.test(username)) {
+        const noZeroUser = username.replace(/^0+/, '') || '0';
+        const retryRes = await callGoogleScript({
+          action: 'trainerLogin',
+          username: noZeroUser,
+          password: pwd
+        });
+        if (retryRes && retryRes.status === 'ok' && retryRes.trainer) {
+          res = retryRes;
+          res.trainer.username = username;
+          res.trainer.employeeId = username;
+        }
+      }
       if (res && res.status === 'ok' && res.trainer) {
         trainerObj = res.trainer;
+        if (/^0\d+$/.test(username) && sameTrainerId(trainerObj.username, username)) {
+          trainerObj.username = username;
+          trainerObj.employeeId = username;
+        }
         cloudChecked = true;
       } else if (res && res.status === 'error' && !String(res.message || '').includes('Unknown action')) {
         // กรณี Code.gs เวอร์ชันใหม่ตอบปฏิเสธชัดเจน (เช่น รหัสผิดหรือถูกระงับ)
         // แต่เช็ก Local Cache เผื่อ Admin เพิ่งสร้างบัญชีบนเครื่องนี้แต่ยังไม่ได้ Deploy Code.gs ใหม่
         const localAccounts = loadLocalTrainerAccounts();
         const localHit = localAccounts.find(a =>
-          String(a.username || '').trim().toLowerCase() === usernameLower &&
+          sameTrainerId(a.username, username) &&
           String(a.password || '').trim() === pwd &&
           a.active !== false
         );
         if (localHit && String(res.message || '').includes('4 ตัวท้าย')) {
           // แปลว่าฝั่ง Apps Script ยังเป็น Code.gs เก่าอยู่ ให้ใช้บัญชีที่ Admin สร้างในเครื่องได้
           trainerObj = {
-            username: localHit.username,
-            employeeId: localHit.username,
-            name: localHit.name || localHit.username,
+            username: username,
+            employeeId: username,
+            name: localHit.name || username,
             department: localHit.department || 'Training / HRD',
             defaultRoom: localHit.defaultRoom || 'HANA01',
             role: localHit.role || 'trainer'
@@ -457,7 +549,7 @@ async function handleTrainerLoginSubmit(event) {
     // 3. Fallback ตรวจสอบบัญชีที่ Admin สร้างไว้ใน Local Storage (กรณีออฟไลน์หรือยังไม่ได้ Deploy Code.gs ใหม่)
     if (!trainerObj && !cloudChecked) {
       const localAccounts = loadLocalTrainerAccounts();
-      const hit = localAccounts.find(a => String(a.username || '').trim().toLowerCase() === usernameLower);
+      const hit = localAccounts.find(a => sameTrainerId(a.username, username));
       if (hit) {
         if (hit.active === false) {
           if (btn) {
@@ -467,10 +559,11 @@ async function handleTrainerLoginSubmit(event) {
           return showErr('บัญชีผู้สอนนี้ถูกระงับการใช้งาน กรุณาติดต่อ Admin');
         }
         if (String(hit.password || '').trim() === pwd) {
+          const finalUser = (/^0\d+$/.test(username) || !hit.username) ? username : hit.username;
           trainerObj = {
-            username: hit.username,
-            employeeId: hit.username,
-            name: hit.name || hit.username,
+            username: finalUser,
+            employeeId: finalUser,
+            name: hit.name || finalUser,
             department: hit.department || 'Training / HRD',
             defaultRoom: hit.defaultRoom || 'HANA01',
             role: hit.role || 'trainer'
@@ -491,12 +584,23 @@ async function handleTrainerLoginSubmit(event) {
 
   saveTrainerSession(trainerObj);
 
+  const trainerOwnerId = String(trainerObj.username || trainerObj.employeeId || '').trim();
   const autoRoom = String(trainerObj.defaultRoom || 'HANA01').toUpperCase();
-  ensureRoomExistsInList(autoRoom, `ห้องสอบของ ${trainerObj.name || trainerObj.username}`, trainerObj.department || 'Training / HRD');
+  ensureRoomExistsInList(autoRoom, `ห้องสอบของ ${trainerObj.name || trainerOwnerId}`, trainerObj.department || 'Training / HRD', trainerOwnerId);
   appSettings.roomCode = autoRoom;
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+
+  // ซ่อน activeSession ของผู้สอนคนอื่นไม่ให้ปนกันเมื่อสลับบัญชี
+  if (appState.activeSession && !isSessionVisibleToCurrentTrainer(appState.activeSession)) {
+    appState.activeSession = null;
+    saveAppState(false);
+  }
+
   updateRoomBadges();
   renderRoomsManagement();
+  renderQuizLibrary();
+  renderLiveResultsTable();
+  renderReportsList();
 
   showTrainerLoginGate(false);
   switchTab('launch');
@@ -522,6 +626,19 @@ function logoutTrainer() {
 }
 
 // ================= ADMIN TRAINER ACCOUNT MANAGEMENT =================
+function mergeCloudTrainerAccountsWithLocal(cloudAccounts) {
+  const prevLocal = loadLocalTrainerAccounts();
+  return (Array.isArray(cloudAccounts) ? cloudAccounts : []).map(acc => {
+    const copy = Object.assign({}, acc);
+    const localMatch = prevLocal.find(la => sameTrainerId(la.username, copy.username));
+    // คงเลข 0 นำหน้าไว้หากในเครื่องบันทึกไว้เป็นรหัสขึ้นต้นด้วย 0 แต่ชีตเก่าตัดออก (จนกว่าจะ Deploy Code.gs ใหม่)
+    if (localMatch && /^0\d+$/.test(String(localMatch.username || '')) && !String(copy.username || '').startsWith('0')) {
+      copy.username = localMatch.username;
+    }
+    return copy;
+  });
+}
+
 async function refreshTrainerAccountsFromCloud() {
   if (!appSettings.gasWebAppUrl) {
     renderAdminUsersTable();
@@ -529,7 +646,7 @@ async function refreshTrainerAccountsFromCloud() {
   }
   const res = await callGoogleScript({ action: 'getTrainerAccounts' });
   if (res && res.status === 'ok' && Array.isArray(res.accounts)) {
-    saveLocalTrainerAccounts(res.accounts);
+    saveLocalTrainerAccounts(mergeCloudTrainerAccountsWithLocal(res.accounts));
   }
   renderAdminUsersTable();
 }
@@ -647,7 +764,7 @@ async function saveAdminTrainerAccount(event) {
   }
 
   const accounts = loadLocalTrainerAccounts();
-  const idx = accounts.findIndex(a => String(a.username || '').toLowerCase() === username.toLowerCase());
+  const idx = accounts.findIndex(a => sameTrainerId(a.username, username));
   const accObj = {
     username: username,
     password: password,
@@ -664,7 +781,7 @@ async function saveAdminTrainerAccount(event) {
   else accounts.push(accObj);
 
   saveLocalTrainerAccounts(accounts);
-  ensureRoomExistsInList(defaultRoom, `ห้องสอบของ ${name}`, department);
+  ensureRoomExistsInList(defaultRoom, `ห้องสอบของ ${name}`, department, username);
   renderAdminUsersTable();
   renderRoomsManagement();
   resetAdminTrainerForm();
@@ -672,7 +789,7 @@ async function saveAdminTrainerAccount(event) {
   if (appSettings.gasWebAppUrl) {
     const res = await callGoogleScript({ action: 'saveTrainerAccount', account: accObj });
     if (res && res.status === 'ok' && Array.isArray(res.accounts)) {
-      saveLocalTrainerAccounts(res.accounts);
+      saveLocalTrainerAccounts(mergeCloudTrainerAccountsWithLocal(res.accounts));
       renderAdminUsersTable();
     }
   }
@@ -683,7 +800,7 @@ async function toggleAdminTrainerActive(username) {
   if (!isCurrentUserAdmin()) return;
   if (String(username).toLowerCase() === MASTER_ADMIN_USERNAME) return;
   const accounts = loadLocalTrainerAccounts();
-  const acc = accounts.find(a => String(a.username || '').toLowerCase() === String(username).toLowerCase());
+  const acc = accounts.find(a => sameTrainerId(a.username, username));
   if (!acc) return;
   acc.active = acc.active === false;
   saveLocalTrainerAccounts(accounts);
@@ -701,11 +818,14 @@ async function deleteAdminTrainerAccount(username) {
   }
   if (!confirm(`ต้องการลบบัญชีผู้สอน "${username}" ใช่หรือไม่?`)) return;
   let accounts = loadLocalTrainerAccounts();
-  accounts = accounts.filter(a => String(a.username || '').toLowerCase() !== String(username).toLowerCase());
+  accounts = accounts.filter(a => !sameTrainerId(a.username, username));
   saveLocalTrainerAccounts(accounts);
   renderAdminUsersTable();
   if (appSettings.gasWebAppUrl) {
     await callGoogleScript({ action: 'deleteTrainerAccount', username: username });
+    if (/^0\d+$/.test(String(username))) {
+      await callGoogleScript({ action: 'deleteTrainerAccount', username: String(username).replace(/^0+/, '') });
+    }
   }
   showToast(`🗑 ลบบัญชีผู้สอน "${username}" เรียบร้อยแล้ว`);
 }
@@ -721,6 +841,20 @@ window.addEventListener('DOMContentLoaded', async () => {
   const examPayloadParam = params.get('exam');
   if (examPayloadParam) {
     importExamFromUrlParam(examPayloadParam);
+  }
+
+  if (currentTrainer && (currentTrainer.username || currentTrainer.employeeId) && params.get('mode') !== 'student') {
+    const myUser = getCurrentTrainerUsername();
+    const myDefaultRoom = String(currentTrainer.defaultRoom || 'HANA01').toUpperCase();
+    ensureRoomExistsInList(myDefaultRoom, `ห้องสอบของ ${currentTrainer.name || myUser}`, currentTrainer.department || 'Training / HRD', myUser);
+    const visRooms = getVisibleRooms();
+    if (!isCurrentUserAdmin() && visRooms.length > 0 && !visRooms.some(r => String(r.code).toUpperCase() === String(appSettings.roomCode).toUpperCase())) {
+      appSettings.roomCode = visRooms[0].code;
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+    }
+    if (appState.activeSession && !isSessionVisibleToCurrentTrainer(appState.activeSession)) {
+      appState.activeSession = null;
+    }
   }
 
   ensureRoomExistsInList(appSettings.roomCode);
@@ -808,8 +942,9 @@ function buildEmbeddedStudentUrl(roomCode) {
   let url = `${baseUrl}?mode=student&room=${encodeURIComponent(code)}`;
 
   try {
-    const session = appState.activeSession;
-    const quiz = appState.quizzes.find(q => q.id === session?.quizId) || appState.quizzes[0];
+    const session = (appState.activeSession && isSessionVisibleToCurrentTrainer(appState.activeSession)) ? appState.activeSession : null;
+    const visQuizzes = getVisibleQuizzes();
+    const quiz = (session ? appState.quizzes.find(q => q.id === session.quizId) : null) || visQuizzes[0];
     if (quiz && window.LZString) {
       const compactPayload = {
         s: session ? {
@@ -825,13 +960,18 @@ function buildEmbeddedStudentUrl(roomCode) {
           sb: quiz.subject || 'HRD',
           sc: quiz.shareCode || 'HANA-269251',
           pp: quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80,
-          qs: (quiz.questions || []).map(item => [
-            item.type || 'TF',
-            item.text || '',
-            item.options || [],
-            item.correctAnswer ?? 'True',
-            (item.imageUrl && String(item.imageUrl).startsWith('http')) ? item.imageUrl : ''
-          ])
+          qs: (quiz.questions || []).map(item => {
+            const rawImg = String(item.imageUrl || '').trim();
+            const dId = extractDriveFileId(rawImg);
+            const compactImg = dId ? ('gd:' + dId) : (rawImg.startsWith('http') ? rawImg : '');
+            return [
+              item.type || 'TF',
+              item.text || '',
+              item.options || [],
+              item.correctAnswer ?? 'True',
+              compactImg
+            ];
+          })
         }
       };
       const compressed = LZString.compressToEncodedURIComponent(JSON.stringify(compactPayload));
@@ -861,15 +1001,22 @@ function importExamFromUrlParam(encodedStr) {
       passPercent: data.q.pp !== undefined ? Number(data.q.pp) : 80,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      questions: (data.q.qs || []).map((arr, idx) => ({
-        id: (data.q.id || 'Q') + '_' + (idx + 1),
-        type: arr[0] || 'TF',
-        text: arr[1] || '',
-        options: Array.isArray(arr[2]) && arr[2].length > 0 ? arr[2] : (arr[0] === 'TF' ? ['True', 'False'] : []),
-        correctAnswer: arr[3] !== undefined ? arr[3] : 'True',
-        imageUrl: arr[4] || '',
-        points: 1
-      }))
+      questions: (data.q.qs || []).map((arr, idx) => {
+        let imgVal = String(arr[4] || '').trim();
+        if (imgVal.startsWith('gd:')) {
+          const driveId = imgVal.slice(3).trim();
+          imgVal = driveId ? `https://drive.google.com/thumbnail?id=${driveId}&sz=w1200` : '';
+        }
+        return {
+          id: (data.q.id || 'Q') + '_' + (idx + 1),
+          type: arr[0] || 'TF',
+          text: arr[1] || '',
+          options: Array.isArray(arr[2]) && arr[2].length > 0 ? arr[2] : (arr[0] === 'TF' ? ['True', 'False'] : []),
+          correctAnswer: arr[3] !== undefined ? arr[3] : 'True',
+          imageUrl: imgVal,
+          points: 1
+        };
+      })
     };
 
     const existingIdx = appState.quizzes.findIndex(q => q.id === importedQuiz.id || q.title === importedQuiz.title);
@@ -1110,12 +1257,13 @@ function toggleStudentPortalMode(forceStudent) {
 }
 
 // ================= UNLIMITED ROOMS MANAGEMENT =================
-function ensureRoomExistsInList(roomCode, roomName = '', department = 'ทั่วไป') {
+function ensureRoomExistsInList(roomCode, roomName = '', department = 'ทั่วไป', ownerOverride = '') {
   const code = String(roomCode || 'THANAT01').toUpperCase().trim();
   if (!code) return;
   if (!Array.isArray(appState.rooms)) {
     appState.rooms = getDefaultRooms();
   }
+  const resolvedOwner = String(ownerOverride || getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME).trim();
   const exists = appState.rooms.find(r => String(r.code).toUpperCase() === code);
   if (!exists) {
     const now = new Date().toISOString();
@@ -1123,6 +1271,7 @@ function ensureRoomExistsInList(roomCode, roomName = '', department = 'ทั่
       code: code,
       name: roomName || `ห้องสอบ ${code}`,
       department: department || 'ทั่วไป',
+      ownerEmpId: resolvedOwner,
       createdAt: now,
       updatedAt: now
     };
@@ -1131,6 +1280,9 @@ function ensureRoomExistsInList(roomCode, roomName = '', department = 'ทั่
     if (appSettings.gasWebAppUrl) {
       callGoogleScript({ action: 'saveRoom', room: newRoom });
     }
+  } else if (ownerOverride && !exists.ownerEmpId) {
+    exists.ownerEmpId = String(ownerOverride).trim();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
   }
 }
 
@@ -1159,14 +1311,19 @@ function updateRoomBadges() {
   const liveRoomPill = document.getElementById('liveRoomPill');
   if (liveRoomPill) liveRoomPill.textContent = 'ห้อง: ' + code;
 
-  const activeQuiz = appState.quizzes.find(q => q.id === appState.activeSession?.quizId) || appState.quizzes[0];
+  const visibleSession = (appState.activeSession && isSessionVisibleToCurrentTrainer(appState.activeSession)) ? appState.activeSession : null;
+  const activeQuiz = (visibleSession ? appState.quizzes.find(q => q.id === visibleSession.quizId) : null) || getVisibleQuizzes()[0] || null;
   const quizBadge = document.getElementById('activeRoomQuizBadge');
-  if (quizBadge && activeQuiz) {
-    quizBadge.textContent = `(ชุดข้อสอบที่เปิดอยู่: ${activeQuiz.title})`;
+  if (quizBadge) {
+    quizBadge.textContent = activeQuiz
+      ? `(ชุดข้อสอบที่เปิดอยู่: ${activeQuiz.title})`
+      : `(ยังไม่ได้เปิดชุดข้อสอบในห้องนี้)`;
   }
   const inviteQuizNameLabel = document.getElementById('inviteQuizNameLabel');
-  if (inviteQuizNameLabel && activeQuiz) {
-    inviteQuizNameLabel.textContent = `📝 ชุดข้อสอบ: ${activeQuiz.title} (${(activeQuiz.questions || []).length} ข้อ)`;
+  if (inviteQuizNameLabel) {
+    inviteQuizNameLabel.textContent = activeQuiz
+      ? `📝 ชุดข้อสอบ: ${activeQuiz.title} (${(activeQuiz.questions || []).length} ข้อ)`
+      : `📝 ยังไม่ได้เปิดชุดข้อสอบในห้องนี้`;
   }
 
   // สร้างลิงก์ที่ฝังชุดข้อสอบปัจจุบันให้มือถือเปิดได้ตรงชุด 100%
@@ -1205,9 +1362,13 @@ function createNewRoom() {
   const existingIdx = appState.rooms.findIndex(r => String(r.code).toUpperCase() === rawCode);
 
   let roomObj;
+  const ownerId = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
   if (existingIdx !== -1) {
     appState.rooms[existingIdx].name = roomName;
     appState.rooms[existingIdx].department = dept;
+    if (!appState.rooms[existingIdx].ownerEmpId) {
+      appState.rooms[existingIdx].ownerEmpId = ownerId;
+    }
     appState.rooms[existingIdx].updatedAt = now;
     roomObj = appState.rooms[existingIdx];
     showToast(`อัปเดตข้อมูลห้องสอบ "${rawCode}" และสลับไปใช้งานห้องนี้เรียบร้อยแล้ว!`);
@@ -1216,6 +1377,7 @@ function createNewRoom() {
       code: rawCode,
       name: roomName,
       department: dept,
+      ownerEmpId: ownerId,
       createdAt: now,
       updatedAt: now
     };
@@ -1255,14 +1417,16 @@ function selectActiveRoom(roomCode, notify = true) {
 
 function deleteRoomByCode(roomCode) {
   const code = String(roomCode || '').toUpperCase();
-  if ((appState.rooms || []).length <= 1) {
-    return showToast('ต้องมีห้องสอบอย่างน้อย 1 ห้องในระบบ');
+  const visibleRooms = getVisibleRooms();
+  if (visibleRooms.length <= 1) {
+    return showToast('ต้องมีห้องสอบอย่างน้อย 1 ห้องสำหรับบัญชีของคุณ');
   }
   if (!confirm(`ต้องการลบห้องสอบ "${code}" ออกจากรายการใช่หรือไม่?`)) return;
 
   appState.rooms = appState.rooms.filter(r => String(r.code).toUpperCase() !== code);
   if (String(appSettings.roomCode).toUpperCase() === code) {
-    appSettings.roomCode = appState.rooms[0].code;
+    const remainingVisible = getVisibleRooms();
+    appSettings.roomCode = (remainingVisible[0] || appState.rooms[0])?.code || 'HANA01';
     if (appState.activeSession) {
       appState.activeSession.roomCode = appSettings.roomCode;
     }
@@ -1289,10 +1453,19 @@ function renderRoomsManagement() {
   const countEl = document.getElementById('totalRoomsCount');
   if (!container) return;
 
-  const rooms = appState.rooms || getDefaultRooms();
+  const rooms = getVisibleRooms();
   if (countEl) countEl.textContent = rooms.length;
 
   const currentActive = String(appSettings.roomCode || 'THANAT01').toUpperCase();
+  const isAdmin = isCurrentUserAdmin();
+
+  if (rooms.length === 0) {
+    container.innerHTML = `
+      <div style="padding:36px;text-align:center;color:#64748b;grid-column:1 / -1;">
+        ยังไม่มีห้องสอบของคุณ กรอกรหัสห้องสอบด้านบนแล้วกด <b>+ สร้างห้องสอบ</b> ได้เลย
+      </div>`;
+    return;
+  }
 
   container.innerHTML = rooms.map(rm => {
     const isCurrent = String(rm.code).toUpperCase() === currentActive;
@@ -1315,8 +1488,9 @@ function renderRoomsManagement() {
           <div style="font-weight:700;font-size:0.98rem;color:#0f172a;margin-bottom:4px;">
             ${escapeHtml(rm.name || rm.code)}
           </div>
-          <div style="font-size:0.8rem;color:#64748b;">
-            ผู้เข้าสอบสะสมในห้องนี้: <b>${studentCount}</b> คน
+          <div style="font-size:0.8rem;color:#64748b;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>ผู้เข้าสอบสะสมในห้องนี้: <b>${studentCount}</b> คน</span>
+            ${isAdmin && rm.ownerEmpId ? `<span style="background:#eff6ff;color:#1e40af;padding:1px 7px;border-radius:5px;font-weight:600;">👤 ${escapeHtml(rm.ownerEmpId)}</span>` : ''}
           </div>
         </div>
 
@@ -1355,16 +1529,22 @@ function renderQuizLibrary() {
   const container = document.getElementById('quizListContainer');
   if (!container) return;
   const keyword = (document.getElementById('quizSearchInput')?.value || '').toLowerCase().trim();
-  const quizzes = (appState.quizzes || []).filter(q =>
-    q.title.toLowerCase().includes(keyword) ||
-    (q.subject || '').toLowerCase().includes(keyword) ||
-    (q.shareCode || '').toLowerCase().includes(keyword)
+  const visibleQuizzes = getVisibleQuizzes();
+  const isAdmin = isCurrentUserAdmin();
+  const quizzes = visibleQuizzes.filter(q =>
+    String(q.title || '').toLowerCase().includes(keyword) ||
+    String(q.subject || '').toLowerCase().includes(keyword) ||
+    String(q.shareCode || '').toLowerCase().includes(keyword) ||
+    (isAdmin && String(q.createdBy || '').toLowerCase().includes(keyword))
   );
 
   if (quizzes.length === 0) {
+    const emptyMsg = keyword
+      ? 'ไม่พบชุดข้อสอบที่ตรงกับคำค้นหา'
+      : 'ยังไม่มีชุดข้อสอบของคุณ คลิกปุ่ม <b>+ Add Exam / Quiz</b> ด้านบนเพื่อสร้างข้อสอบใหม่';
     container.innerHTML = `
       <div style="padding:42px;text-align:center;color:#6b7280;">
-        ยังไม่มีชุดข้อสอบที่ตรงกับการค้นหา คลิกปุ่ม <b>+ Add Exam / Quiz</b> ด้านบนเพื่อสร้างข้อสอบใหม่
+        ${emptyMsg}
       </div>`;
     return;
   }
@@ -1372,7 +1552,7 @@ function renderQuizLibrary() {
   container.innerHTML = quizzes.map(q => {
     const qCount = (q.questions || []).length;
     const dateStr = q.updatedAt ? new Date(q.updatedAt).toLocaleDateString('th-TH') : '-';
-    const isCurrentlyLaunched = appState.activeSession?.quizId === q.id;
+    const isCurrentlyLaunched = appState.activeSession?.quizId === q.id && isSessionVisibleToCurrentTrainer(appState.activeSession);
     return `
       <div class="quiz-row" style="${isCurrentlyLaunched ? 'background:#f0fdf4;' : ''}">
         <div class="quiz-info-main">
@@ -1397,6 +1577,7 @@ function renderQuizLibrary() {
               <span>หมวด/แผนก: ${escapeHtml(q.subject || 'ทั่วไป')}</span>
               <span>•</span>
               <span class="soc-code-pill">${escapeHtml(q.shareCode || 'HANA-100000')}</span>
+              ${isAdmin ? `<span>•</span><span class="soc-code-pill" style="background:#f3e8ff;color:#6b21a8;">👤 ${escapeHtml(q.createdBy || 'training')}</span>` : ''}
               <span>•</span>
               <span>อัปเดต ${dateStr}</span>
             </div>
@@ -1485,6 +1666,7 @@ function duplicateQuiz(quizId) {
   const copy = JSON.parse(JSON.stringify(quiz));
   copy.id = 'QUIZ_' + Date.now();
   copy.title = quiz.title + ' (Copy)';
+  copy.createdBy = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
   copy.shareCode = 'HANA-' + Math.floor(100000 + Math.random() * 900000);
   copy.updatedAt = new Date().toISOString();
   appState.quizzes.unshift(copy);
@@ -1497,9 +1679,14 @@ function duplicateQuiz(quizId) {
 function deleteQuizById(quizId) {
   if (!confirm('ต้องการลบชุดข้อสอบนี้ใช่หรือไม่?')) return;
   appState.quizzes = appState.quizzes.filter(q => q.id !== quizId);
-  if (appState.activeSession && appState.activeSession.quizId === quizId && appState.quizzes.length > 0) {
-    appState.activeSession.quizId = appState.quizzes[0].id;
-    appState.activeSession.quizTitle = appState.quizzes[0].title;
+  const visQuizzes = getVisibleQuizzes();
+  if (appState.activeSession && appState.activeSession.quizId === quizId) {
+    if (visQuizzes.length > 0) {
+      appState.activeSession.quizId = visQuizzes[0].id;
+      appState.activeSession.quizTitle = visQuizzes[0].title;
+    } else {
+      appState.activeSession = null;
+    }
   }
   saveAppState();
   renderQuizLibrary();
@@ -1512,7 +1699,8 @@ function deleteQuizById(quizId) {
 // ================= QUESTION IMAGE HELPERS & GOOGLE DRIVE AUTO-FOLDER =================
 function extractDriveFileId(url) {
   if (!url) return '';
-  const str = String(url);
+  const str = String(url).trim();
+  if (str.startsWith('gd:')) return str.slice(3).trim();
   let m = str.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/);
   if (m) return m[1];
   m = str.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
@@ -1525,27 +1713,79 @@ function extractDriveFileId(url) {
 function getDisplayImageUrl(url) {
   if (!url) return '';
   const str = String(url).trim();
+  if (localImageDataUrlCache[str]) return localImageDataUrlCache[str];
   if (str.startsWith('data:image/')) return str;
   const driveId = extractDriveFileId(str);
-  if (driveId) return `https://lh3.googleusercontent.com/d/${driveId}`;
+  if (driveId) {
+    if (localImageDataUrlCache[driveId]) return localImageDataUrlCache[driveId];
+    // ใช้ Google Drive Thumbnail API เป็น URL หลัก (รองรับมือถือ iOS Safari / Android / LINE Browser เสถียรกว่า lh3)
+    return `https://drive.google.com/thumbnail?id=${driveId}&sz=w1200`;
+  }
   return str;
 }
 
-function handleQuestionImageError(imgEl) {
-  if (!imgEl || imgEl.dataset.fallbackTried) return;
+async function handleQuestionImageError(imgEl) {
+  if (!imgEl) return;
+  const stage = Number(imgEl.dataset.fallbackStage || '0');
   const orig = imgEl.getAttribute('data-orig-url') || imgEl.src || '';
   const driveId = extractDriveFileId(orig);
-  if (driveId) {
-    imgEl.dataset.fallbackTried = '1';
-    imgEl.src = `https://drive.google.com/thumbnail?id=${driveId}&sz=w1200`;
+
+  // ขั้นที่ 1: ลองโหลดผ่าน lh3.googleusercontent.com
+  if (stage === 0 && driveId) {
+    imgEl.dataset.fallbackStage = '1';
+    imgEl.src = `https://lh3.googleusercontent.com/d/${driveId}=w1200`;
+    return;
+  }
+
+  // ขั้นที่ 2: ดึง Base64 ตรงจาก Google Apps Script (ข้ามข้อจำกัดคุกกี้/ITP บนมือถือ 100%)
+  if (stage <= 1 && driveId && appSettings.gasWebAppUrl) {
+    imgEl.dataset.fallbackStage = '2';
+    if (localImageDataUrlCache[driveId]) {
+      imgEl.src = localImageDataUrlCache[driveId];
+      return;
+    }
+    try {
+      const res = await callGoogleScript({ action: 'getImageBase64', file_id: driveId });
+      if (res && res.status === 'ok' && res.dataUrl) {
+        localImageDataUrlCache[driveId] = res.dataUrl;
+        localImageDataUrlCache[orig] = res.dataUrl;
+        imgEl.src = res.dataUrl;
+        return;
+      }
+    } catch (e) {
+      console.warn('Apps Script image proxy failed:', e);
+    }
+  }
+
+  // ขั้นที่ 3: แสดงปุ่มโหลดรูปใหม่หากเน็ตมือถือช้าหรือหลุด
+  if (stage < 3) {
+    imgEl.dataset.fallbackStage = '3';
+    if (!imgEl.parentElement?.querySelector('.img-retry-btn')) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn-outline img-retry-btn';
+      retryBtn.style.cssText = 'margin-top:8px;font-size:0.8rem;padding:6px 12px;';
+      retryBtn.textContent = '🔄 โหลดรูปภาพอีกครั้ง';
+      retryBtn.onclick = () => {
+        imgEl.dataset.fallbackStage = '0';
+        imgEl.style.display = '';
+        retryBtn.remove();
+        imgEl.src = getDisplayImageUrl(orig) + (getDisplayImageUrl(orig).includes('?') ? '&' : '?') + 't=' + Date.now();
+      };
+      imgEl.style.display = 'none';
+      imgEl.parentElement?.appendChild(retryBtn);
+    }
   }
 }
 
 function openImageLightbox(src) {
   const img = document.getElementById('lightboxPreviewImg');
   if (!img || !src) return;
-  img.removeAttribute('data-fallback-tried');
+  img.removeAttribute('data-fallback-stage');
+  img.style.display = '';
+  img.parentElement?.querySelector('.img-retry-btn')?.remove();
   img.setAttribute('data-orig-url', src);
+  img.setAttribute('referrerpolicy', 'no-referrer');
   img.onerror = () => handleQuestionImageError(img);
   img.src = getDisplayImageUrl(src);
   openModal('imageLightboxModal');
@@ -1677,7 +1917,7 @@ function renderBuilderQuestions() {
     const imageRowHtml = q.imageUrl ? `
       <div class="q-image-row">
         <div class="q-image-preview-wrap">
-          <img src="${escapeHtml(imgUrl)}" data-orig-url="${escapeHtml(q.imageUrl)}" onerror="handleQuestionImageError(this)"
+          <img src="${escapeHtml(imgUrl)}" data-orig-url="${escapeHtml(q.imageUrl)}" referrerpolicy="no-referrer" onerror="handleQuestionImageError(this)"
             class="q-image-thumb" onclick="openImageLightbox('${escapeHtml(q.imageUrl)}')" title="คลิกเพื่อดูภาพขนาดเต็ม" />
           <div style="display:flex;flex-direction:column;gap:4px;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1916,6 +2156,7 @@ async function saveBuilderQuiz() {
   });
 
   const now = new Date().toISOString();
+  const ownerUsername = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
   let savedQuiz = null;
 
   if (builderEditingQuizId) {
@@ -1925,6 +2166,9 @@ async function saveBuilderQuiz() {
       appState.quizzes[idx].subject = subject;
       appState.quizzes[idx].passPercent = passPercent;
       appState.quizzes[idx].questions = cleanQuestions;
+      if (!appState.quizzes[idx].createdBy) {
+        appState.quizzes[idx].createdBy = ownerUsername;
+      }
       appState.quizzes[idx].updatedAt = now;
       savedQuiz = appState.quizzes[idx];
     }
@@ -1936,7 +2180,7 @@ async function saveBuilderQuiz() {
       title: title,
       subject: subject,
       passPercent: passPercent,
-      createdBy: currentTrainer?.employeeId || '',
+      createdBy: ownerUsername,
       shareCode: 'HANA-' + Math.floor(100000 + Math.random() * 900000),
       createdAt: now,
       updatedAt: now,
@@ -1954,6 +2198,33 @@ async function saveBuilderQuiz() {
   renderQuizLibrary();
   closeModal('createQuizModal');
   showToast(`💾 กำลังบันทึกชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) ลง Google Sheets...`);
+
+  // หากมีรูปที่ยังเป็น Base64 (data:image/) ให้อัปโหลดขึ้น Google Drive ทีละรูปก่อนซิงค์ลง Sheet เพื่อไม่ให้เกินลิมิตขนาดเซลล์และให้มือถือโหลดรูปได้ 100%
+  if (appSettings.gasWebAppUrl) {
+    for (let qi = 0; qi < savedQuiz.questions.length; qi++) {
+      const qItem = savedQuiz.questions[qi];
+      if (qItem && typeof qItem.imageUrl === 'string' && qItem.imageUrl.startsWith('data:image/')) {
+        const mimeMatch = qItem.imageUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+        const upRes = await callGoogleScript({
+          action: 'uploadQuestionImage',
+          quizTitle: savedQuiz.title,
+          questionNum: qi + 1,
+          fileName: `Q${qi + 1}_image.jpg`,
+          mimeType: mimeMatch ? mimeMatch[1] : 'image/jpeg',
+          base64Data: qItem.imageUrl,
+          rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+        });
+        if (upRes && upRes.status === 'ok' && upRes.imageUrl) {
+          localImageDataUrlCache[upRes.imageUrl] = qItem.imageUrl;
+          if (upRes.fileId) localImageDataUrlCache[upRes.fileId] = qItem.imageUrl;
+          qItem.imageUrl = upRes.imageUrl;
+          qItem.imageDriveFileId = upRes.fileId || '';
+          qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
+        }
+      }
+    }
+    saveAppState(false);
+  }
 
   const syncRes = await syncQuizToGoogleSheet(savedQuiz);
   if (syncRes && syncRes.uploadedImages) {
@@ -2409,7 +2680,7 @@ function openLaunchQuizModal(activityType = 'quiz', preselectedQuizId = null) {
 
   const roomSel = document.getElementById('launchSelectRoomCode');
   if (roomSel) {
-    const rooms = appState.rooms || getDefaultRooms();
+    const rooms = getVisibleRooms();
     roomSel.innerHTML = rooms.map(rm => {
       const selected = String(rm.code).toUpperCase() === String(appSettings.roomCode).toUpperCase() ? 'selected' : '';
       return `<option value="${escapeHtml(rm.code)}" ${selected}>${escapeHtml(rm.code)} — ${escapeHtml(rm.name)}</option>`;
@@ -2417,10 +2688,15 @@ function openLaunchQuizModal(activityType = 'quiz', preselectedQuizId = null) {
   }
 
   const sel = document.getElementById('launchSelectQuizId');
-  sel.innerHTML = appState.quizzes.map(q => {
-    const isSel = preselectedQuizId && q.id === preselectedQuizId ? 'selected' : '';
-    return `<option value="${q.id}" ${isSel}>${escapeHtml(q.title)} (${(q.questions || []).length} ข้อ)</option>`;
-  }).join('');
+  const visibleQuizzes = getVisibleQuizzes();
+  if (visibleQuizzes.length === 0) {
+    sel.innerHTML = `<option value="">-- ยังไม่มีชุดข้อสอบของคุณ (กรุณาสร้างชุดข้อสอบในหน้า Library ก่อน) --</option>`;
+  } else {
+    sel.innerHTML = visibleQuizzes.map(q => {
+      const isSel = preselectedQuizId && q.id === preselectedQuizId ? 'selected' : '';
+      return `<option value="${q.id}" ${isSel}>${escapeHtml(q.title)} (${(q.questions || []).length} ข้อ)</option>`;
+    }).join('');
+  }
 
   selectDeliveryMethod(activityType === 'team' ? 'team_challenge' : 'instant_feedback');
 
@@ -2497,6 +2773,7 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
     roomCode: appSettings.roomCode || 'THANAT01',
     quizId: quiz.id,
     quizTitle: quiz.title,
+    trainerUsername: getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME,
     activityType: activityType,
     status: 'active',
     settings: settings,
@@ -2517,13 +2794,15 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
 }
 
 function launchExitTicket() {
-  const exitQuizId = 'QUIZ_EXIT_TICKET';
+  const ownerId = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
+  const exitQuizId = 'QUIZ_EXIT_TICKET_' + ownerId.replace(/[^a-zA-Z0-9]/g, '_');
   let exitQuiz = appState.quizzes.find(q => q.id === exitQuizId);
   if (!exitQuiz) {
     exitQuiz = {
       id: exitQuizId,
       title: 'Exit Ticket (ประเมินความเข้าใจหลังการอบรม)',
       subject: 'ประเมินผลท้ายการอบรม',
+      createdBy: ownerId,
       shareCode: 'HANA-EXIT01',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -2568,6 +2847,7 @@ function launchQuickQuestion(qType) {
     id: 'QUIZ_QUICK_' + Date.now(),
     title: `Quick Question (${typeLabel})`,
     subject: 'Quick Question',
+    createdBy: getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME,
     shareCode: 'HANA-QUICK',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -2619,7 +2899,7 @@ function renderLiveResultsTable() {
   const navCounter = document.getElementById('navOnlineCount');
 
   const session = appState.activeSession;
-  if (!session || session.status === 'cleared') {
+  if (!session || session.status === 'cleared' || !isSessionVisibleToCurrentTrainer(session)) {
     if (emptyEl) emptyEl.style.display = 'flex';
     if (activeEl) activeEl.style.display = 'none';
     if (navCounter) navCounter.textContent = '0';
@@ -2872,6 +3152,7 @@ function finishCurrentActivity() {
     quizId: quiz.id,
     quizTitle: quiz.title,
     quizSubject: quiz.subject || 'ทั่วไป',
+    createdBy: session.trainerUsername || getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME,
     deliveryMethod: session.settings?.deliveryMethod || 'instant_feedback',
     settings: JSON.parse(JSON.stringify(session.settings || {})),
     startedAt: session.startedAt || now,
@@ -3050,9 +3331,11 @@ function handleStudentVisibilityChange() {
   }
 }
 
-function startStudentTimer(minutes) {
+function startStudentTimer(minutes, resumeSeconds = 0) {
   if (currentStudent.timerInterval) clearInterval(currentStudent.timerInterval);
-  currentStudent.remainingSeconds = Math.max(1, Number(minutes || 15)) * 60;
+  currentStudent.remainingSeconds = resumeSeconds > 0
+    ? Math.floor(resumeSeconds)
+    : (Math.max(1, Number(minutes || 15)) * 60);
   const badge = document.getElementById('stuTimerBadge');
   const updateDisplay = () => {
     const m = Math.floor(currentStudent.remainingSeconds / 60);
@@ -3073,6 +3356,10 @@ function startStudentTimer(minutes) {
   currentStudent.timerInterval = setInterval(() => {
     currentStudent.remainingSeconds--;
     updateDisplay();
+    // บันทึกเวลาที่เหลือลงเครื่องทุก 5 วินาทีเพื่อรองรับกรณีเน็ตหลุดแล้วกลับเข้ามาทำต่อ
+    if (currentStudent.remainingSeconds > 0 && currentStudent.remainingSeconds % 5 === 0 && appState.activeSession) {
+      saveStudentLocalProgress(appState.activeSession.id, currentStudent, false);
+    }
     if (currentStudent.remainingSeconds <= 0) {
       clearInterval(currentStudent.timerInterval);
       currentStudent.timerInterval = null;
@@ -3106,6 +3393,12 @@ async function syncStudentRoomSessionFromCloud(roomCode) {
   if (data && data.status === 'ok' && data.quiz) {
     const existingIdx = appState.quizzes.findIndex(q => q.id === data.quiz.id);
     if (existingIdx !== -1) {
+      const localQs = appState.quizzes[existingIdx].questions || [];
+      (data.quiz.questions || []).forEach((rq, qi) => {
+        if (!rq.imageUrl && localQs[qi]?.imageUrl) {
+          rq.imageUrl = localQs[qi].imageUrl;
+        }
+      });
       appState.quizzes[existingIdx] = data.quiz;
     } else {
       appState.quizzes.unshift(data.quiz);
@@ -3367,6 +3660,62 @@ async function lookupStudentEmployeeNow() {
   return null;
 }
 
+// ================= STUDENT PROGRESS PERSISTENCE (RESUME ON DISCONNECT) =================
+function normalizeStudentIdForSession(empId, name) {
+  const rawEmp = String(empId || '').trim();
+  if (rawEmp) {
+    const clean = rawEmp.toUpperCase().replace(/\s+/g, '');
+    const stripped = clean.replace(/^0+/, '') || '0';
+    return 'EMP_' + stripped;
+  }
+  return 'STU_' + String(name || 'ANON').replace(/\s+/g, '_').toUpperCase();
+}
+
+function getStudentProgressKey(sessionId, studentId) {
+  return `HANA_STU_PROG_${String(sessionId || '')}_${String(studentId || '')}`;
+}
+
+function saveStudentLocalProgress(sessionId, stuObj, isCompleted = false) {
+  if (!sessionId || !stuObj || !stuObj.id) return;
+  try {
+    const payload = {
+      sessionId: String(sessionId),
+      roomCode: stuObj.roomCode || '',
+      studentId: stuObj.id,
+      empId: stuObj.empId || '',
+      name: stuObj.name || '',
+      department: stuObj.department || '',
+      teamName: stuObj.teamName || '',
+      answers: stuObj.answers || {},
+      questionOrder: stuObj.questionOrder || [],
+      optionOrderMap: stuObj.optionOrderMap || {},
+      remainingSeconds: Number(stuObj.remainingSeconds || 0),
+      tabSwitches: Number(stuObj.tabSwitches || 0),
+      monitoringLog: stuObj.monitoringLog || [],
+      completed: Boolean(isCompleted),
+      savedAt: new Date().toISOString()
+    };
+    localStorage.setItem(getStudentProgressKey(sessionId, stuObj.id), JSON.stringify(payload));
+  } catch (e) {}
+}
+
+function loadStudentLocalProgress(sessionId, studentId) {
+  if (!sessionId || !studentId) return null;
+  try {
+    const raw = localStorage.getItem(getStudentProgressKey(sessionId, studentId));
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearStudentLocalProgress(sessionId, studentId) {
+  if (!sessionId || !studentId) return;
+  try {
+    localStorage.removeItem(getStudentProgressKey(sessionId, studentId));
+  } catch (e) {}
+}
+
 async function studentEnterRoom() {
   const room = document.getElementById('stuRoomInput').value.trim().toUpperCase();
   const empId = (document.getElementById('stuEmpIdInput')?.value || '').trim();
@@ -3399,27 +3748,37 @@ async function studentEnterRoom() {
     }
   }
 
-  if (joinBtn) {
-    joinBtn.disabled = false;
-    joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
-  }
-
-  ensureRoomExistsInList(room);
-  appSettings.roomCode = room;
+  const department = String(currentResolvedEmployee?.department || '').trim();
 
   if (!session || session.status === 'finished' || session.status === 'cleared') {
+    if (joinBtn) {
+      joinBtn.disabled = false;
+      joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+    }
     return showToast('ขณะนี้ยังไม่มีข้อสอบที่เปิดสอบในห้องนี้ กรุณารอผู้คุมสอบกด Launch');
   }
   if (session.status === 'paused') {
+    if (joinBtn) {
+      joinBtn.disabled = false;
+      joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+    }
     return showToast('ผู้คุมสอบหยุดรับคำตอบชั่วคราว กรุณารอสักครู่');
   }
 
   // ตรวจสอบ Require Names / Employee ID
   if (cfg.requireNames !== false) {
     if (!empId) {
+      if (joinBtn) {
+        joinBtn.disabled = false;
+        joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+      }
       return showToast('กรุณากรอกรหัสประจำตัวพนักงานของคุณ');
     }
     if (!name) {
+      if (joinBtn) {
+        joinBtn.disabled = false;
+        joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+      }
       return showToast('ไม่พบรหัสพนักงานนี้ในฐานข้อมูล กรุณาตรวจสอบรหัสพนักงานหรือกดกรอกชื่อเอง');
     }
   }
@@ -3432,34 +3791,115 @@ async function studentEnterRoom() {
   if (cfg.restrictionsEnabled && cfg.accessPasscode) {
     const enteredPass = (document.getElementById('stuPasscodeInput')?.value || '').trim();
     if (enteredPass !== cfg.accessPasscode) {
+      if (joinBtn) {
+        joinBtn.disabled = false;
+        joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+      }
       return showToast('🔒 รหัสผ่านเข้าสอบไม่ถูกต้อง กรุณาตรวจสอบกับผู้คุมสอบ');
     }
   }
 
-  const studentId = 'STU_' + name.replace(/\s+/g, '_').toUpperCase();
+  const studentId = normalizeStudentIdForSession(empId, name);
   const quiz = appState.quizzes.find(q => q.id === session.quizId) || appState.quizzes[0];
-  if (!quiz) return showToast('ไม่พบชุดข้อสอบของห้องนี้');
+  if (!quiz) {
+    if (joinBtn) {
+      joinBtn.disabled = false;
+      joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+    }
+    return showToast('ไม่พบชุดข้อสอบของห้องนี้');
+  }
+
+  // ดึงประวัติคำตอบเดิม (รองรับกรณีเน็ตหลุด/ปิดหน้าจอแล้วกลับเข้ามาทำต่อด้วยรหัสพนักงานเดิม)
+  const localProg = loadStudentLocalProgress(session.id, studentId);
+  let cloudResp = null;
+  if (appSettings.gasWebAppUrl) {
+    if (joinBtn) joinBtn.textContent = '⏳ กำลังตรวจสอบความคืบหน้าข้อสอบเดิม...';
+    const progRes = await callGoogleScript({
+      action: 'getStudentProgress',
+      session_id: session.id,
+      room_code: room,
+      student_id: studentId,
+      emp_id: empId
+    });
+    if (progRes && progRes.status === 'ok' && progRes.response) {
+      cloudResp = progRes.response;
+    }
+  }
+
+  if (joinBtn) {
+    joinBtn.disabled = false;
+    joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
+  }
+
+  ensureRoomExistsInList(room);
+  appSettings.roomCode = room;
+
+  const empNorm = empId ? empId.replace(/^0+/, '').toLowerCase() : '';
+  let existing = appState.responses.find(r => {
+    if (String(r.sessionId) !== String(session.id)) return false;
+    if (r.studentId === studentId) return true;
+    if (empNorm && String(r.studentName || '').toLowerCase().includes(empNorm)) return true;
+    return false;
+  });
+
+  if (!existing && cloudResp) {
+    existing = Object.assign({}, cloudResp, {
+      sessionId: session.id,
+      roomCode: room,
+      studentId: studentId,
+      studentName: name,
+      department: department || cloudResp.department || ''
+    });
+    appState.responses.push(existing);
+  }
+
+  const totalQ = (quiz.questions || []).length;
+  const isPreviouslyCompleted = Boolean(
+    existing?.completed ||
+    cloudResp?.completed ||
+    localProg?.completed ||
+    (cloudResp?.answers && totalQ > 0 && Object.keys(cloudResp.answers).length >= totalQ && cfg.deliveryMethod !== 'open_navigation')
+  );
 
   // ตรวจสอบ One Attempt
-  let existing = appState.responses.find(r =>
-    String(r.sessionId) === String(session.id) && r.studentId === studentId
-  );
-  if (cfg.oneAttempt && existing && existing.completed) {
+  if (cfg.oneAttempt && isPreviouslyCompleted) {
     return showToast('🚫 ข้อสอบนี้กำหนดให้ทำได้เพียง 1 ครั้ง (One Attempt) คุณส่งข้อสอบไปแล้ว');
   }
 
+  // รวมคำตอบเดิมจาก Local Storage + appState + Google Sheets (เฉพาะกรณีที่ยังทำไม่จบ)
+  let mergedAnswers = {};
+  let isResumingInProgress = false;
+  if (!isPreviouslyCompleted) {
+    const sources = [cloudResp?.answers, existing?.answers, localProg?.answers];
+    sources.forEach(src => {
+      if (src && typeof src === 'object') {
+        Object.keys(src).forEach(k => {
+          if (src[k] && src[k].value !== undefined && String(src[k].value).trim() !== '') {
+            mergedAnswers[k] = src[k];
+          }
+        });
+      }
+    });
+    isResumingInProgress = Object.keys(mergedAnswers).length > 0;
+  } else {
+    // สอบซ้ำรอบใหม่ -> ล้างแคชของรอบที่ทำจบแล้ว
+    clearStudentLocalProgress(session.id, studentId);
+  }
+
   const teamName = (cfg.deliveryMethod === 'team_challenge' || session.activityType === 'team')
-    ? (document.getElementById('stuTeamSelect')?.value || 'Blue Team')
+    ? (document.getElementById('stuTeamSelect')?.value || localProg?.teamName || existing?.teamName || 'Blue Team')
     : '';
 
-  const totalQ = (quiz.questions || []).length;
   const baseIndices = Array.from({ length: totalQ }, (_, i) => i);
-  const questionOrder = (cfg.shuffle && cfg.deliveryMethod !== 'teacher_paced')
-    ? shuffleArrayCopy(baseIndices)
-    : baseIndices;
+  const canReuseOrder = isResumingInProgress && Array.isArray(localProg?.questionOrder) && localProg.questionOrder.length === totalQ;
+  const questionOrder = canReuseOrder
+    ? localProg.questionOrder.slice()
+    : ((cfg.shuffle && cfg.deliveryMethod !== 'teacher_paced') ? shuffleArrayCopy(baseIndices) : baseIndices);
 
-  const optionOrderMap = {};
-  if (cfg.shuffleAnswers) {
+  let optionOrderMap = {};
+  if (isResumingInProgress && localProg?.optionOrderMap && typeof localProg.optionOrderMap === 'object') {
+    optionOrderMap = JSON.parse(JSON.stringify(localProg.optionOrderMap));
+  } else if (cfg.shuffleAnswers) {
     (quiz.questions || []).forEach((q, qIdx) => {
       if (q.type === 'MC' && Array.isArray(q.options)) {
         optionOrderMap[qIdx] = shuffleArrayCopy(q.options.map((_, oi) => oi));
@@ -3467,22 +3907,34 @@ async function studentEnterRoom() {
     });
   }
 
+  // หาข้อแรกที่ยังไม่ได้ตอบเพื่อข้ามไปทำต่อทันทีเมื่อกลับเข้ามาหลังเน็ตหลุด
+  let startDisplayIdx = 0;
+  if (cfg.deliveryMethod === 'teacher_paced') {
+    startDisplayIdx = Number(cfg.teacherPacedIndex || 0);
+  } else if (isResumingInProgress) {
+    const firstUnanswered = questionOrder.findIndex(origIdx => !mergedAnswers[origIdx] || !String(mergedAnswers[origIdx].value || '').trim());
+    startDisplayIdx = firstUnanswered !== -1 ? firstUnanswered : Math.max(0, totalQ - 1);
+  }
+
+  const resolvedDept = department || localProg?.department || existing?.department || '';
   stopStudentExamGuards();
 
   currentStudent = {
     id: studentId,
+    empId: empId,
     name: name,
+    department: resolvedDept,
     teamName: teamName,
     roomCode: room,
-    currentIndex: cfg.deliveryMethod === 'teacher_paced' ? Number(cfg.teacherPacedIndex || 0) : 0,
+    currentIndex: startDisplayIdx,
     questionOrder: questionOrder,
     optionOrderMap: optionOrderMap,
     selectedOption: '',
-    answers: existing?.answers ? JSON.parse(JSON.stringify(existing.answers)) : {},
-    tabSwitches: existing?.tabSwitches || 0,
-    monitoringLog: existing?.monitoringLog || [],
+    answers: JSON.parse(JSON.stringify(mergedAnswers)),
+    tabSwitches: Math.max(Number(existing?.tabSwitches || 0), Number(localProg?.tabSwitches || 0)),
+    monitoringLog: (existing?.monitoringLog?.length ? existing.monitoringLog : localProg?.monitoringLog) || [],
     timerInterval: null,
-    remainingSeconds: 0,
+    remainingSeconds: isResumingInProgress ? Number(localProg?.remainingSeconds || 0) : 0,
     monitoringActive: true
   };
 
@@ -3506,25 +3958,30 @@ async function studentEnterRoom() {
       roomCode: room,
       studentId: currentStudent.id,
       studentName: name,
+      department: resolvedDept,
       teamName: teamName,
-      answers: {},
+      answers: JSON.parse(JSON.stringify(mergedAnswers)),
       score: 0,
       percent: 0,
       firstAttemptPercent: lockedFirstPct !== undefined ? lockedFirstPct : 0,
       passedPercent: prevPassedPct,
       passCriteria: quizPassCriteria,
       attemptCount: attemptCount,
-      tabSwitches: 0,
-      monitoringLog: [],
+      tabSwitches: currentStudent.tabSwitches,
+      monitoringLog: currentStudent.monitoringLog,
       completed: false,
       updatedAt: new Date().toISOString()
     };
+    recalculateStudentScore(existing, quiz);
     appState.responses.push(existing);
     saveAppState();
   } else {
+    existing.studentId = studentId;
+    existing.studentName = name;
+    existing.department = resolvedDept || existing.department || '';
     existing.teamName = teamName || existing.teamName || '';
     // หากพนักงานทำซ้ำใน session เดิม (และไม่ได้เปิด One Attempt) ให้นับเป็นรอบสอบใหม่และล็อกคะแนนสอบแรกไว้
-    if (existing.completed && !cfg.oneAttempt) {
+    if (isPreviouslyCompleted && !cfg.oneAttempt) {
       if (!prevHist) {
         appState.studentAttemptHistory[histKey] = {
           completedCount: 1,
@@ -3541,16 +3998,22 @@ async function studentEnterRoom() {
       existing.percent = 0;
       existing.completed = false;
       currentStudent.answers = {};
+      currentStudent.currentIndex = 0;
+    } else if (isResumingInProgress) {
+      existing.answers = JSON.parse(JSON.stringify(mergedAnswers));
+      recalculateStudentScore(existing, quiz);
+      existing.completed = false;
     }
     existing.passCriteria = quizPassCriteria;
     saveAppState();
   }
+  saveStudentLocalProgress(session.id, currentStudent, false);
   syncStudentResponseToGoogleSheet(existing, quiz);
 
   // เปิดใช้งาน Time Limit / Activity Monitoring / Restrictions
   const timerBadge = document.getElementById('stuTimerBadge');
   if (cfg.timeLimitEnabled) {
-    startStudentTimer(cfg.timeLimitMinutes || 15);
+    startStudentTimer(cfg.timeLimitMinutes || 15, isResumingInProgress ? currentStudent.remainingSeconds : 0);
   } else if (timerBadge) {
     timerBadge.style.display = 'none';
   }
@@ -3576,6 +4039,11 @@ async function studentEnterRoom() {
   document.getElementById('studentQuizStep').style.display = 'block';
 
   renderStudentCurrentQuestion();
+
+  if (isResumingInProgress) {
+    const answeredCount = Object.keys(currentStudent.answers).length;
+    showToast(`🔄 พบข้อมูลการทำข้อสอบเดิม (ตอบไปแล้ว ${answeredCount}/${totalQ} ข้อ) — ทำต่อจากข้อที่ ${currentStudent.currentIndex + 1} ได้เลย!`);
+  }
 }
 
 function renderStudentCurrentQuestion() {
@@ -3594,7 +4062,7 @@ function renderStudentCurrentQuestion() {
 
   document.getElementById('stuQuizTitleDisplay').textContent = quiz.title;
   document.getElementById('stuDisplayName').textContent =
-    `ผู้เข้าสอบ: ${currentStudent.name}${currentStudent.teamName ? ` [${currentStudent.teamName}]` : ''} (ห้อง: ${currentStudent.roomCode})`;
+    `ผู้เข้าสอบ: ${currentStudent.name}${currentStudent.department ? ` (แผนก: ${currentStudent.department})` : ''}${currentStudent.teamName ? ` [${currentStudent.teamName}]` : ''} | ห้อง: ${currentStudent.roomCode}`;
   document.getElementById('stuProgressBadge').textContent = `ข้อ ${displayIdx + 1} / ${questions.length}`;
 
   // จัดการปุ่มและแถบควบคุมตาม Delivery Method
@@ -3637,7 +4105,7 @@ function renderStudentCurrentQuestion() {
     const imgSrc = getDisplayImageUrl(q.imageUrl);
     imageHtml = `
       <div class="stu-question-image-wrap">
-        <img src="${escapeHtml(imgSrc)}" data-orig-url="${escapeHtml(q.imageUrl)}" onerror="handleQuestionImageError(this)"
+        <img src="${escapeHtml(imgSrc)}" data-orig-url="${escapeHtml(q.imageUrl)}" referrerpolicy="no-referrer" loading="eager" onerror="handleQuestionImageError(this)"
           class="stu-question-image" onclick="openImageLightbox('${escapeHtml(q.imageUrl)}')" title="แตะเพื่อขยายรูปภาพ" />
       </div>
     `;
@@ -3771,6 +4239,7 @@ function studentSubmitCurrentAnswer() {
   resp.updatedAt = new Date().toISOString();
 
   saveAppState();
+  saveStudentLocalProgress(session.id, currentStudent, false);
   syncStudentResponseToGoogleSheet(resp, quiz);
 
   if (cfg.instantFeedback && method !== 'open_navigation') {
@@ -3852,6 +4321,7 @@ function finishStudentExam() {
     resp.passStatus = (resp.percent >= passCriteria || resp.passedPercent !== '') ? 'ผ่าน (PASS)' : 'ไม่ผ่าน (FAIL)';
     resp.updatedAt = new Date().toISOString();
     saveAppState();
+    if (session) saveStudentLocalProgress(session.id, currentStudent, true);
     if (quiz) syncStudentResponseToGoogleSheet(resp, quiz);
   }
 
@@ -3943,11 +4413,14 @@ async function pullAllDataFromGoogleSheets(notify = false) {
         if (!remoteQ || !remoteQ.id) return;
         const idx = appState.quizzes.findIndex(localQ => localQ.id === remoteQ.id);
         if (idx !== -1) {
-          // รักษา local imageUrl ไว้หากฝั่ง remote ยังไม่มีคอลัมน์ image_url
+          // รักษา local imageUrl และ createdBy ไว้หากฝั่ง remote ยังไม่มีค่า
           const localQs = appState.quizzes[idx].questions || [];
           (remoteQ.questions || []).forEach((rq, qi) => {
             if (!rq.imageUrl && localQs[qi]?.imageUrl) rq.imageUrl = localQs[qi].imageUrl;
           });
+          if (!remoteQ.createdBy && appState.quizzes[idx].createdBy) {
+            remoteQ.createdBy = appState.quizzes[idx].createdBy;
+          }
           appState.quizzes[idx] = remoteQ;
         } else {
           appState.quizzes.push(remoteQ);
@@ -3957,8 +4430,12 @@ async function pullAllDataFromGoogleSheets(notify = false) {
     if (Array.isArray(data.rooms) && data.rooms.length > 0) {
       data.rooms.forEach(remoteRm => {
         if (!remoteRm || !remoteRm.code) return;
-        const exists = appState.rooms.some(r => String(r.code).toUpperCase() === String(remoteRm.code).toUpperCase());
-        if (!exists) appState.rooms.push(remoteRm);
+        const localIdx = appState.rooms.findIndex(r => String(r.code).toUpperCase() === String(remoteRm.code).toUpperCase());
+        if (localIdx === -1) {
+          appState.rooms.push(remoteRm);
+        } else if (remoteRm.ownerEmpId && !appState.rooms[localIdx].ownerEmpId) {
+          appState.rooms[localIdx].ownerEmpId = remoteRm.ownerEmpId;
+        }
       });
     }
     if (Array.isArray(data.reports) && data.reports.length > 0) {
@@ -3973,7 +4450,8 @@ async function pullAllDataFromGoogleSheets(notify = false) {
     if (Array.isArray(data.sessions) && data.sessions.length > 0) {
       const roomSessions = data.sessions.filter(s =>
         String(s.roomCode).toUpperCase() === String(appSettings.roomCode).toUpperCase() &&
-        s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id)
+        s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id) &&
+        isSessionVisibleToCurrentTrainer(s)
       );
       if (roomSessions.length > 0) {
         appState.activeSession = roomSessions[roomSessions.length - 1];
@@ -4067,9 +4545,11 @@ async function pollLiveFromGoogleSheet(notify = false) {
   const data = await callGoogleScript({ action: 'getAllData' });
   if (data && data.status === 'ok') {
     if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+      const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
       const roomSessions = data.sessions.filter(s =>
         String(s.roomCode).toUpperCase() === activeRoom &&
-        s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id)
+        s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id) &&
+        (isStudentViewOpen || isSessionVisibleToCurrentTrainer(s))
       );
       if (roomSessions.length > 0) {
         const latestSess = roomSessions[roomSessions.length - 1];
@@ -4143,10 +4623,10 @@ function formatPdfShortDate(isoStr) {
 }
 
 function getAllReportsList() {
-  const list = Array.isArray(appState.reports) ? appState.reports.slice() : [];
-  // หากมี activeSession ที่ยังไม่ได้กด Finish แสดงเป็นรายการ Live ชั่วคราวด้านบนด้วย
+  const list = getVisibleReports().slice();
+  // หากมี activeSession ที่ยังไม่ได้กด Finish แสดงเป็นรายการ Live ชั่วคราวด้านบนด้วย (เฉพาะของผู้สอนคนนี้หรือ Admin)
   const session = appState.activeSession;
-  if (session && session.status !== 'cleared' && !list.some(r => r.sessionId === session.id)) {
+  if (session && session.status !== 'cleared' && isSessionVisibleToCurrentTrainer(session) && !list.some(r => r.sessionId === session.id)) {
     const quiz = appState.quizzes.find(q => q.id === session.quizId);
     if (quiz) {
       const resps = getResponsesForSession(session);
@@ -4159,11 +4639,12 @@ function getAllReportsList() {
         quizId: quiz.id,
         quizTitle: quiz.title,
         quizSubject: quiz.subject || 'ทั่วไป',
+        createdBy: session.trainerUsername || quiz.createdBy || '',
         deliveryMethod: session.settings?.deliveryMethod || 'instant_feedback',
         settings: session.settings || {},
         startedAt: session.startedAt,
         finishedAt: new Date().toISOString(),
-        passRateThreshold: 80,
+        passRateThreshold: quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80,
         questions: quiz.questions || [],
         responses: resps,
         avgPercent: avg
