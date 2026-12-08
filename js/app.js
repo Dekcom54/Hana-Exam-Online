@@ -596,6 +596,10 @@ async function handleTrainerLoginSubmit(event) {
     saveAppState(false);
   }
 
+  // ล้างช่องค้นหาคลังข้อสอบป้องกันเบราว์เซอร์เติม Username อัตโนมัติลงในช่องค้นหา
+  clearQuizSearchInput(false);
+  setTimeout(() => clearQuizSearchInput(false), 350);
+
   updateRoomBadges();
   renderRoomsManagement();
   renderQuizLibrary();
@@ -618,6 +622,7 @@ async function handleTrainerLoginSubmit(event) {
 function logoutTrainer() {
   if (!confirm('ต้องการออกจากระบบใช่หรือไม่?')) return;
   saveTrainerSession(null);
+  clearQuizSearchInput(false);
   const pwdEl = document.getElementById('loginPasswordInput');
   if (pwdEl) pwdEl.value = '';
   switchTab('launch');
@@ -835,6 +840,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   loadSettings();
   currentTrainer = loadTrainerSession();
   updateTrainerNavbarBadge();
+  clearQuizSearchInput(false);
 
   // 1. ตรวจสอบว่ามีข้อมูลข้อสอบแนบมากับ URL หรือไม่ (?mode=student&room=...&exam=...)
   const params = new URLSearchParams(window.location.search);
@@ -1216,7 +1222,14 @@ function switchTab(tabName) {
   const target = document.getElementById('view-' + tabName);
   if (target) target.classList.add('active');
 
-  if (tabName === 'library') renderQuizLibrary();
+  if (tabName === 'library') {
+    // ป้องกันกรณีเบราว์เซอร์ (Edge/Chrome) เติมรหัสผู้สอนลงช่องค้นหาอัตโนมัติ
+    const searchEl = document.getElementById('quizSearchInput');
+    if (searchEl && searchEl.value && sameTrainerId(searchEl.value, getCurrentTrainerUsername()) && document.activeElement !== searchEl) {
+      searchEl.value = '';
+    }
+    renderQuizLibrary();
+  }
   if (tabName === 'live') renderLiveResultsTable();
   if (tabName === 'reports') renderReportsList();
   if (tabName === 'rooms') {
@@ -1519,6 +1532,17 @@ function copyStudentLink() {
 }
 
 // ================= LIBRARY & ADD QUIZ MENU =================
+function clearQuizSearchInput(shouldRender = true) {
+  const inp = document.getElementById('quizSearchInput');
+  const clr = document.getElementById('quizSearchClearBtn');
+  if (inp) {
+    inp.value = '';
+    inp.setAttribute('readonly', 'readonly');
+  }
+  if (clr) clr.style.display = 'none';
+  if (shouldRender) renderQuizLibrary();
+}
+
 function toggleAddQuizMenu(e) {
   e.stopPropagation();
   const pop = document.getElementById('addQuizPopover');
@@ -1528,7 +1552,17 @@ function toggleAddQuizMenu(e) {
 function renderQuizLibrary() {
   const container = document.getElementById('quizListContainer');
   if (!container) return;
-  const keyword = (document.getElementById('quizSearchInput')?.value || '').toLowerCase().trim();
+  const searchEl = document.getElementById('quizSearchInput');
+  const clearBtn = document.getElementById('quizSearchClearBtn');
+
+  // ดักจับกรณีเบราว์เซอร์แอบ Autofill รหัสผู้สอน (เช่น 88193) ลงช่องค้นหาขณะที่ไม่ได้พิมพ์เอง
+  if (searchEl && searchEl.value && document.activeElement !== searchEl && sameTrainerId(searchEl.value, getCurrentTrainerUsername())) {
+    searchEl.value = '';
+  }
+
+  const keyword = (searchEl?.value || '').toLowerCase().trim();
+  if (clearBtn) clearBtn.style.display = keyword ? 'inline-block' : 'none';
+
   const visibleQuizzes = getVisibleQuizzes();
   const isAdmin = isCurrentUserAdmin();
   const quizzes = visibleQuizzes.filter(q =>
@@ -1540,7 +1574,12 @@ function renderQuizLibrary() {
 
   if (quizzes.length === 0) {
     const emptyMsg = keyword
-      ? 'ไม่พบชุดข้อสอบที่ตรงกับคำค้นหา'
+      ? `
+        <div style="margin-bottom:12px;">ไม่พบชุดข้อสอบที่ตรงกับคำค้นหา "<b>${escapeHtml(keyword)}</b>"</div>
+        <button type="button" class="btn-outline" onclick="clearQuizSearchInput()" style="padding:7px 14px;font-size:0.84rem;">
+          🔄 ล้างคำค้นหา (แสดงชุดข้อสอบทั้งหมด ${visibleQuizzes.length} ชุด)
+        </button>
+      `
       : 'ยังไม่มีชุดข้อสอบของคุณ คลิกปุ่ม <b>+ Add Exam / Quiz</b> ด้านบนเพื่อสร้างข้อสอบใหม่';
     container.innerHTML = `
       <div style="padding:42px;text-align:center;color:#6b7280;">
@@ -1791,7 +1830,7 @@ function openImageLightbox(src) {
   openModal('imageLightboxModal');
 }
 
-function compressImageFileToDataUrl(file, maxWidth = 1100, quality = 0.84) {
+function compressImageFileToDataUrl(file, maxWidth = 1000, quality = 0.82) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์รูปภาพได้'));
@@ -1812,8 +1851,9 @@ function compressImageFileToDataUrl(file, maxWidth = 1100, quality = 0.84) {
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
-        const outMime = (file.type === 'image/png') ? 'image/png' : 'image/jpeg';
-        const dataUrl = outMime === 'image/png' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality);
+        // บีบอัดเป็น JPEG เสมอเพื่อลดขนาดไฟล์ (~60-120KB) ให้อัปโหลดขึ้น Google Drive และโหลดบนมือถือได้รวดเร็วไม่ค้าง
+        const outMime = 'image/jpeg';
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
         resolve({ dataUrl, mimeType: outMime });
       };
       img.src = ev.target.result;
@@ -2148,6 +2188,15 @@ async function saveBuilderQuiz() {
     return showToast('กรุณาเพิ่มคำถามอย่างน้อย 1 ข้อก่อนบันทึก');
   }
 
+  // รอให้รูปภาพที่กำลังอัปโหลดขึ้น Google Drive เสร็จก่อน (สูงสุด 10 วินาที) เพื่อไม่ให้รูปหลุดเมื่อกดบันทึกทันที
+  if (builderQuestions.some(q => q._uploadingDrive)) {
+    showToast('⏳ กำลังรอการอัปโหลดรูปภาพขึ้น Google Drive ให้เสร็จสมบูรณ์...');
+    const waitStart = Date.now();
+    while (builderQuestions.some(q => q._uploadingDrive) && (Date.now() - waitStart) < 10000) {
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }
+
   // ล้างสถานะชั่วคราวก่อนบันทึก
   const cleanQuestions = builderQuestions.map(q => {
     const copy = Object.assign({}, q);
@@ -2201,6 +2250,7 @@ async function saveBuilderQuiz() {
 
   // หากมีรูปที่ยังเป็น Base64 (data:image/) ให้อัปโหลดขึ้น Google Drive ทีละรูปก่อนซิงค์ลง Sheet เพื่อไม่ให้เกินลิมิตขนาดเซลล์และให้มือถือโหลดรูปได้ 100%
   if (appSettings.gasWebAppUrl) {
+    let failedImgCount = 0;
     for (let qi = 0; qi < savedQuiz.questions.length; qi++) {
       const qItem = savedQuiz.questions[qi];
       if (qItem && typeof qItem.imageUrl === 'string' && qItem.imageUrl.startsWith('data:image/')) {
@@ -2220,10 +2270,15 @@ async function saveBuilderQuiz() {
           qItem.imageUrl = upRes.imageUrl;
           qItem.imageDriveFileId = upRes.fileId || '';
           qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
+        } else {
+          failedImgCount++;
         }
       }
     }
     saveAppState(false);
+    if (failedImgCount > 0) {
+      showToast(`⚠️ มีรูปภาพ ${failedImgCount} ข้อที่ยังอัปโหลดขึ้น Google Drive ไม่สำเร็จ กรุณาตรวจสอบการ Deploy Code.gs ใน Apps Script`);
+    }
   }
 
   const syncRes = await syncQuizToGoogleSheet(savedQuiz);
@@ -2867,10 +2922,37 @@ function launchQuickQuestion(qType) {
 }
 
 // ================= LIVE RESULTS VIEW (ACTIVE + IMAGE 4 EMPTY STATE) =================
+function extractNumericEmpId(resp) {
+  const nameStr = String(resp?.studentName || '').trim();
+  const idStr = String(resp?.studentId || '').trim();
+  // ดึงรหัสพนักงานตัวเลขจากต้นชื่อ เช่น "056894 ธนัช ยอดวงค์" -> 56894
+  const mName = nameStr.match(/^0*(\d+)/);
+  if (mName) return { hasNum: true, num: Number(mName[1]) };
+  // หรือดึงจาก studentId เช่น "EMP_56894"
+  const mId = idStr.match(/(\d+)/);
+  if (mId) return { hasNum: true, num: Number(mId[1]) };
+  return { hasNum: false, num: Number.MAX_SAFE_INTEGER };
+}
+
+function compareStudentsByEmpIdAsc(a, b) {
+  const infoA = extractNumericEmpId(a);
+  const infoB = extractNumericEmpId(b);
+  if (infoA.hasNum && infoB.hasNum) {
+    if (infoA.num !== infoB.num) return infoA.num - infoB.num;
+  } else if (infoA.hasNum !== infoB.hasNum) {
+    return infoA.hasNum ? -1 : 1;
+  }
+  return String(a?.studentName || '').localeCompare(String(b?.studentName || ''), 'th', { numeric: true });
+}
+
+function sortStudentResponsesAsc(list) {
+  return (Array.isArray(list) ? list.slice() : []).sort(compareStudentsByEmpIdAsc);
+}
+
 function getResponsesForSession(session) {
   if (!session) return [];
   const clearedSet = new Set(appState.clearedSessionIds || []);
-  return (appState.responses || []).filter(r => {
+  const filtered = (appState.responses || []).filter(r => {
     if (!r) return false;
     if (clearedSet.has(r.sessionId)) return false;
     if (String(r.sessionId) === String(session.id)) return true;
@@ -2881,6 +2963,7 @@ function getResponsesForSession(session) {
     }
     return false;
   });
+  return sortStudentResponsesAsc(filtered);
 }
 
 function getDeliveryMethodLabel(method) {
@@ -3021,6 +3104,7 @@ function renderLiveResultsTable() {
 function renderMatrixIntoElements(thead, tbody, questions, responses, opts = {}) {
   if (!thead || !tbody) return;
   const { showNames = true, showResponses = true, showResults = true, showMonitoringBadge = false } = opts;
+  const sortedResponses = sortStudentResponsesAsc(responses);
 
   const qHeadersHtml = (questions || []).map((q, idx) =>
     `<th class="q-col-header color-${idx % 5}" title="${escapeHtml(q.text)}">${idx + 1}</th>`
@@ -3028,13 +3112,13 @@ function renderMatrixIntoElements(thead, tbody, questions, responses, opts = {})
 
   thead.innerHTML = `
     <tr>
-      <th class="col-name">NAME ▲</th>
+      <th class="col-name">รหัส / NAME ▲</th>
       <th class="col-score">SCORE %</th>
       ${qHeadersHtml}
     </tr>
   `;
 
-  const rowsHtml = (responses || []).map((resp, rIdx) => {
+  const rowsHtml = sortedResponses.map((resp, rIdx) => {
     const displayName = showNames ? escapeHtml(resp.studentName) : `Examinee #${rIdx + 1}`;
     const displayScore = showResults ? `${resp.percent || 0}%` : '—';
     const switches = Number(resp.tabSwitches || 0);
@@ -3131,7 +3215,7 @@ function togglePauseActivity() {
   showToast(appState.activeSession.status === 'paused' ? 'หยุดรับคำตอบชั่วคราว (Paused)' : 'เปิดรับคำตอบต่อแล้ว (Resumed)');
 }
 
-function finishCurrentActivity() {
+async function finishCurrentActivity() {
   const session = appState.activeSession;
   if (!session) return showToast('ยังไม่มีกิจกรรมที่กำลังเปิดสอบอยู่');
 
@@ -3139,12 +3223,15 @@ function finishCurrentActivity() {
   if (!quiz) return;
 
   const now = new Date().toISOString();
-  const sessionResponses = getResponsesForSession(session);
+  const sessionResponses = sortStudentResponsesAsc(getResponsesForSession(session));
   const avgPct = sessionResponses.length > 0
     ? Math.round(sessionResponses.reduce((sum, r) => sum + Number(r.percent || 0), 0) / sessionResponses.length)
     : 0;
+  const passThreshold = quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80;
+  const passedCount = sessionResponses.filter(r => Number(r.percent || 0) >= passThreshold).length;
+  const passRatePercent = sessionResponses.length > 0 ? Math.round((passedCount / sessionResponses.length) * 100) : 0;
 
-  // สร้าง Report Snapshot เก็บถาวรใน appState.reports เพื่อให้โหลด Excel / PDF ได้ตลอดแม้ล้างหน้า Live Results แล้ว
+  // สร้าง Report Snapshot เก็บถาวรในฐานข้อมูล Reports (เรียงรหัสพนักงานจากน้อยไปมากเรียบร้อย)
   const reportObj = {
     id: 'RPT_' + Date.now(),
     sessionId: session.id,
@@ -3157,14 +3244,14 @@ function finishCurrentActivity() {
     settings: JSON.parse(JSON.stringify(session.settings || {})),
     startedAt: session.startedAt || now,
     finishedAt: now,
-    passRateThreshold: quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80,
+    passRateThreshold: passThreshold,
+    passRatePercent: passRatePercent,
     questions: JSON.parse(JSON.stringify(quiz.questions || [])),
     responses: JSON.parse(JSON.stringify(sessionResponses)),
     avgPercent: avgPct
   };
 
   if (!Array.isArray(appState.reports)) appState.reports = [];
-  // อัปเดตหากมี report ของ session เดียวกันอยู่แล้ว หรือเพิ่มใหม่บนสุด
   const existingIdx = appState.reports.findIndex(rp => rp.sessionId === session.id);
   if (existingIdx !== -1) {
     appState.reports[existingIdx] = reportObj;
@@ -3172,19 +3259,38 @@ function finishCurrentActivity() {
     appState.reports.unshift(reportObj);
   }
 
-  appState.activeSession.status = 'finished';
-  appState.activeSession.endedAt = now;
-  saveAppState();
-
-  if (appSettings.gasWebAppUrl) {
-    callGoogleScript({ action: 'updateSessionStatus', session_id: session.id, status: 'finished' });
-    callGoogleScript({ action: 'saveReport', report: reportObj });
+  // ย้ายข้อมูลจากหน้า Live Results เข้าสู่ฐานข้อมูล Report ทันที (หน้า Live ว่างพร้อมเปิดสอบรอบถัดไป)
+  if (!Array.isArray(appState.clearedSessionIds)) appState.clearedSessionIds = [];
+  if (!appState.clearedSessionIds.includes(session.id)) {
+    appState.clearedSessionIds.push(session.id);
   }
+  const finishedSessionId = session.id;
+  const finishedRoomCode = session.roomCode;
+  appState.activeSession = null;
+  appState.responses = (appState.responses || []).filter(r => String(r.sessionId) !== String(finishedSessionId));
 
-  // พาผู้ดูแลมายังหน้า Report Detail ทันทีตามรูปที่ 3
+  saveAppState();
+  renderLiveResultsTable();
+  renderQuizLibrary();
+
+  // พาผู้ดูแลมายังหน้า Report Detail ทันที
   switchTab('reports');
   openReportDetail(reportObj.id);
-  showToast('☑ จบการสอบแล้ว! สามารถกด Export Results เพื่อดาวน์โหลด Excel หรือ PDF รายบุคคลได้ทันที');
+  showToast('⏳ กำลังบันทึกผลสอบลงฐานข้อมูล Reports บน Google Sheets...');
+
+  if (appSettings.gasWebAppUrl) {
+    const [saveRes] = await Promise.all([
+      callGoogleScript({ action: 'saveReport', report: reportObj }),
+      callGoogleScript({ action: 'clearLiveSession', session_id: finishedSessionId, room_code: finishedRoomCode })
+    ]);
+    if (saveRes && saveRes.status === 'ok') {
+      showToast('✅ จบการสอบและย้ายข้อมูลลงฐานข้อมูล Report เรียบร้อยแล้ว! กด Export Results เพื่อโหลด Excel / PDF ได้ทันที');
+    } else {
+      showToast('☑ บันทึกผลสอบเข้าสู่หน้า Reports เรียบร้อยแล้ว! (กด Export Results เพื่อโหลด Excel / PDF ได้ทันที)');
+    }
+  } else {
+    showToast('✅ จบการสอบและย้ายข้อมูลลงหน้า Reports เรียบร้อยแล้ว! กด Export Results เพื่อโหลด Excel / PDF ได้ทันที');
+  }
 }
 
 function clearLiveResultsAfterExport(sessionId) {
@@ -4442,10 +4548,14 @@ async function pullAllDataFromGoogleSheets(notify = false) {
       if (!Array.isArray(appState.reports)) appState.reports = [];
       data.reports.forEach(remoteRp => {
         if (!remoteRp || !remoteRp.id) return;
-        if (!appState.reports.some(r => r.id === remoteRp.id)) {
+        const existIdx = appState.reports.findIndex(r => r.id === remoteRp.id || (remoteRp.sessionId && r.sessionId === remoteRp.sessionId));
+        if (existIdx === -1) {
           appState.reports.push(remoteRp);
+        } else if (!appState.reports[existIdx].responses?.length && remoteRp.responses?.length) {
+          appState.reports[existIdx] = remoteRp;
         }
       });
+      appState.reports.sort((a, b) => String(b.finishedAt || '').localeCompare(String(a.finishedAt || '')));
     }
     if (Array.isArray(data.sessions) && data.sessions.length > 0) {
       const roomSessions = data.sessions.filter(s =>
@@ -4726,10 +4836,49 @@ function renderReportsList() {
           <button class="btn-report-cyan" style="padding:7px 14px;font-size:0.82rem;" onclick="openReportDetail('${escapeHtml(rp.id)}'); openExportResultsModal();">
             ⬇ Export Results
           </button>
+          <button class="btn-outline" style="padding:7px 10px;font-size:0.82rem;color:#dc2626;border-color:#fca5a5;" onclick="deleteReportById('${escapeHtml(rp.id)}')" title="ลบรายงานนี้ออกจากหน้า Reports">
+            🗑 ลบ
+          </button>
         </div>
       </div>
     `;
   }).join('');
+}
+
+async function deleteReportById(reportId) {
+  const report = getAllReportsList().find(r => r.id === reportId);
+  if (!report) return;
+
+  if (report.isLiveDraft) {
+    if (!confirm(`รายงาน "${report.quizTitle}" กำลังเปิดสอบอยู่ (LIVE) ต้องการจบและลบออกจากหน้า Reports ใช่หรือไม่?`)) return;
+    clearLiveResultsAfterExport(report.sessionId);
+    renderReportsList();
+    showToast('🗑 ล้างรายการรอบสอบปัจจุบันเรียบร้อยแล้ว');
+    return;
+  }
+
+  if (!confirm(`ต้องการลบรายงานผลสอบ "${report.quizTitle}" (ห้อง: ${report.roomCode}) ออกจากหน้า Reports ใช่หรือไม่?`)) return;
+
+  appState.reports = (appState.reports || []).filter(r => r.id !== report.id);
+  if (currentReportDetailId === report.id) {
+    showReportsListView();
+  }
+  saveAppState();
+  renderReportsList();
+
+  if (appSettings.gasWebAppUrl) {
+    await callGoogleScript({
+      action: 'deleteReport',
+      report_id: report.id,
+      session_id: report.sessionId || ''
+    });
+  }
+  showToast(`🗑 ลบรายงาน "${report.quizTitle}" เรียบร้อยแล้ว`);
+}
+
+function deleteCurrentReportFromDetail() {
+  if (!currentReportDetailId) return;
+  deleteReportById(currentReportDetailId);
 }
 
 function openReportDetail(reportId) {
@@ -4747,7 +4896,8 @@ function openReportDetail(reportId) {
     infoIcon.title = `ห้องสอบ: ${report.roomCode} | จำนวนข้อสอบ: ${(report.questions || []).length} ข้อ | รูปแบบ: ${getDeliveryMethodLabel(report.deliveryMethod)}`;
   }
 
-  const resps = report.responses || [];
+  const resps = sortStudentResponsesAsc(report.responses || []);
+  report.responses = resps;
   const stuCount = resps.length;
   document.getElementById('reportStatStudents').textContent = `${stuCount} ${stuCount === 1 ? 'student' : 'students'}`;
   document.getElementById('reportStatRoomLabel').textContent = `Room: ${report.roomCode}`;
@@ -4810,7 +4960,7 @@ function renderReportMonitoringTable() {
   const wrap = document.getElementById('reportMonitoringTableWrap');
   const report = getReportById(currentReportDetailId);
   if (!wrap || !report) return;
-  const resps = report.responses || [];
+  const resps = sortStudentResponsesAsc(report.responses || []);
   if (resps.length === 0) {
     wrap.innerHTML = `<div style="color:#64748b;font-size:0.88rem;">ยังไม่มีข้อมูลผู้เข้าสอบในรอบนี้</div>`;
     return;
@@ -4852,10 +5002,11 @@ function openExportResultsModal() {
   const report = getReportById(currentReportDetailId);
   if (!report) return showToast('ไม่พบข้อมูลรายงานที่จะส่งออก');
 
-  // เติมรายชื่อผู้เข้าสอบในแท็บ Individual Student PDFs
+  // เติมรายชื่อผู้เข้าสอบในแท็บ Individual Student PDFs (เรียงตามรหัสพนักงานน้อย -> มาก)
   const listEl = document.getElementById('exportPdfStudentList');
   if (listEl) {
-    const resps = report.responses || [];
+    const resps = sortStudentResponsesAsc(report.responses || []);
+    report.responses = resps;
     if (resps.length === 0) {
       listEl.innerHTML = `<div style="padding:10px;color:#64748b;text-align:center;font-size:0.84rem;">ยังไม่มีผู้เข้าสอบในรายงานนี้</div>`;
     } else {
@@ -4911,7 +5062,7 @@ function getOptionFullText(question, rawAnswer) {
  */
 function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
   const questions = report.questions || [];
-  const responses = report.responses || [];
+  const responses = sortStudentResponsesAsc(report.responses || []);
   const totalQ = questions.length;
   const avgPct = responses.length > 0
     ? Math.round(responses.reduce((s, r) => s + Number(r.percent || 0), 0) / responses.length)
@@ -5396,7 +5547,7 @@ async function generateIndividualStudentPdfBlob(report, studentResp, resolvedImg
 
 async function generateResultsSummaryPdfBlob(report, showNames = true) {
   const questions = report.questions || [];
-  const responses = report.responses || [];
+  const responses = sortStudentResponsesAsc(report.responses || []);
   const totalQ = questions.length;
   const avg = responses.length > 0
     ? Math.round(responses.reduce((s, r) => s + Number(r.percent || 0), 0) / responses.length)
@@ -5669,7 +5820,7 @@ async function handleExportSaveToDrive(tabKey) {
 function handleExportEmail(tabKey) {
   const report = getReportById(currentReportDetailId);
   if (!report) return;
-  const resps = report.responses || [];
+  const resps = sortStudentResponsesAsc(report.responses || []);
   const totalQ = (report.questions || []).length;
   const lines = [
     `รายงานผลสอบ: ${report.quizTitle}`,

@@ -22,7 +22,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <!-- LZ-String (Compress Exam Data into Student URL for 100% instant mobile loading) -->
   <script src="https://cdn.jsdelivr.net/npm/lz-string@1.5.0/libs/lz-string.min.js"></script>
-  <link rel="stylesheet" href="css/style.css?v=20261204" />
+  <link rel="stylesheet" href="css/style.css?v=20261208" />
 </head>
 <body class="studio-theme">
 
@@ -262,7 +262,14 @@
               <circle cx="11" cy="11" r="8"></circle>
               <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
             </svg>
-            <input type="text" id="quizSearchInput" placeholder="ค้นหาชุดข้อสอบ..." oninput="renderQuizLibrary()" />
+            <input type="search" id="quizSearchInput" name="hana_quiz_filter_keyword"
+              placeholder="ค้นหาชุดข้อสอบ..."
+              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+              data-lpignore="true" data-form-type="other"
+              readonly onfocus="this.removeAttribute('readonly')"
+              oninput="renderQuizLibrary()" />
+            <button type="button" id="quizSearchClearBtn" onclick="clearQuizSearchInput()" title="ล้างคำค้นหา"
+              style="display:none;border:none;background:none;color:#64748b;cursor:pointer;font-size:0.9rem;padding:0 4px;line-height:1;">✕</button>
           </div>
 
           <button class="btn-primary-blue" id="addQuizBtn" onclick="toggleAddQuizMenu(event)">
@@ -572,6 +579,9 @@
           <div class="report-header-actions">
             <button class="btn-report-cyan-soft" onclick="emailResultsToStudents()">Email Results to Students</button>
             <button class="btn-report-cyan" onclick="openExportResultsModal()">Export Results</button>
+            <button class="btn-outline" style="color:#dc2626;border-color:#fca5a5;padding:9px 14px;" onclick="deleteCurrentReportFromDetail()" title="ลบรายงานนี้ออกจากหน้า Reports">
+              🗑 ลบรายงาน
+            </button>
           </div>
         </div>
 
@@ -1456,6 +1466,6 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/app.js?v=20261204"></script>
+  <script src="js/app.js?v=20261208"></script>
 </body>
 </html>
