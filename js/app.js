@@ -24,6 +24,38 @@ const PREV_STORAGE_KEY = 'HANA_EXAM_APP_STATE_V1';
 const LEGACY_STORAGE_KEY = 'SOCRATIVE_APP_STATE_V1';
 const SETTINGS_KEY = 'HANA_EXAM_APP_SETTINGS_V2';
 const LEGACY_SETTINGS_KEY = 'HANA_EXAM_APP_SETTINGS_V1';
+const TAB_ROOM_STORAGE_KEY = 'HANA_TAB_ROOM_CODE_V1';
+
+function getTabRoomCode() {
+  try {
+    const tabRoom = sessionStorage.getItem(TAB_ROOM_STORAGE_KEY);
+    if (tabRoom && tabRoom.trim()) return tabRoom.trim().toUpperCase();
+  } catch (e) {}
+  return String(appSettings.roomCode || 'THANAT01').trim().toUpperCase();
+}
+
+function setTabRoomCode(code, persistGlobal = true) {
+  const clean = String(code || 'THANAT01').trim().toUpperCase();
+  if (!clean) return;
+  appSettings.roomCode = clean;
+  try {
+    sessionStorage.setItem(TAB_ROOM_STORAGE_KEY, clean);
+  } catch (e) {}
+  if (persistGlobal) {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+    } catch (e) {}
+  }
+}
+
+function getChoiceLetter(idx) {
+  const safeIdx = Math.max(0, Math.min(25, Number(idx) || 0));
+  return String.fromCharCode(65 + safeIdx);
+}
+
+function stripChoicePrefix(optText) {
+  return String(optText || '').replace(/^[A-Zก-ฮ][\.\)]\s*/i, '');
+}
 
 // ตั้งค่า PDF.js worker
 if (window.pdfjsLib) {
@@ -585,16 +617,19 @@ async function handleTrainerLoginSubmit(event) {
   saveTrainerSession(trainerObj);
 
   const trainerOwnerId = String(trainerObj.username || trainerObj.employeeId || '').trim();
-  const autoRoom = String(trainerObj.defaultRoom || 'HANA01').toUpperCase();
-  ensureRoomExistsInList(autoRoom, `ห้องสอบของ ${trainerObj.name || trainerOwnerId}`, trainerObj.department || 'Training / HRD', trainerOwnerId);
-  appSettings.roomCode = autoRoom;
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+  const baseDefaultRoom = String(trainerObj.defaultRoom || 'HANA01').toUpperCase();
+  ensureRoomExistsInList(baseDefaultRoom, `ห้องสอบของ ${trainerObj.name || trainerOwnerId}`, trainerObj.department || 'Training / HRD', trainerOwnerId);
 
-  // ซ่อน activeSession ของผู้สอนคนอื่นไม่ให้ปนกันเมื่อสลับบัญชี
-  if (appState.activeSession && !isSessionVisibleToCurrentTrainer(appState.activeSession)) {
-    appState.activeSession = null;
-    saveAppState(false);
-  }
+  // หากแท็บนี้ยังไม่มีห้องประจำแท็บ ให้ใช้ห้องประจำตัวของ user (หรือหากห้องนั้นกำลังเปิดสอบในแท็บอื่น ให้ยังคงสลับ/สร้างห้องใหม่ได้อิสระ)
+  let tabRoom = '';
+  try { tabRoom = (sessionStorage.getItem(TAB_ROOM_STORAGE_KEY) || '').trim().toUpperCase(); } catch (e) {}
+  const targetRoom = tabRoom || baseDefaultRoom;
+  setTabRoomCode(targetRoom);
+
+  const sessionsMap = appState.activeSessionsByRoom || {};
+  const roomSess = sessionsMap[targetRoom] || (appState.activeSession && String(appState.activeSession.roomCode || '').toUpperCase() === targetRoom ? appState.activeSession : null);
+  appState.activeSession = (roomSess && isSessionVisibleToCurrentTrainer(roomSess)) ? roomSess : null;
+  saveAppState(false);
 
   // ล้างช่องค้นหาคลังข้อสอบป้องกันเบราว์เซอร์เติม Username อัตโนมัติลงในช่องค้นหา
   clearQuizSearchInput(false);
@@ -615,7 +650,7 @@ async function handleTrainerLoginSubmit(event) {
   showToast(
     isCurrentUserAdmin()
       ? `👑 ยินดีต้อนรับ Admin (${trainerObj.username}) — สามารถจัดการบัญชีผู้สอนได้ที่เมนู "👑 จัดการผู้สอน"`
-      : `👋 ยินดีต้อนรับผู้สอน ${trainerObj.name || trainerObj.username} (ห้องสอบ: ${autoRoom})`
+      : `👋 ยินดีต้อนรับผู้สอน ${trainerObj.name || trainerObj.username} (ห้องสอบแท็บนี้: ${getTabRoomCode()})`
   );
 }
 
@@ -854,13 +889,14 @@ window.addEventListener('DOMContentLoaded', async () => {
     const myDefaultRoom = String(currentTrainer.defaultRoom || 'HANA01').toUpperCase();
     ensureRoomExistsInList(myDefaultRoom, `ห้องสอบของ ${currentTrainer.name || myUser}`, currentTrainer.department || 'Training / HRD', myUser);
     const visRooms = getVisibleRooms();
-    if (!isCurrentUserAdmin() && visRooms.length > 0 && !visRooms.some(r => String(r.code).toUpperCase() === String(appSettings.roomCode).toUpperCase())) {
-      appSettings.roomCode = visRooms[0].code;
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+    let curTabRoom = getTabRoomCode();
+    if (!isCurrentUserAdmin() && visRooms.length > 0 && !visRooms.some(r => String(r.code).toUpperCase() === curTabRoom)) {
+      curTabRoom = visRooms[0].code;
     }
-    if (appState.activeSession && !isSessionVisibleToCurrentTrainer(appState.activeSession)) {
-      appState.activeSession = null;
-    }
+    setTabRoomCode(curTabRoom);
+    const sessionsMap = appState.activeSessionsByRoom || {};
+    const tabSess = sessionsMap[curTabRoom] || (appState.activeSession && String(appState.activeSession.roomCode || '').toUpperCase() === curTabRoom ? appState.activeSession : null);
+    appState.activeSession = (tabSess && isSessionVisibleToCurrentTrainer(tabSess)) ? tabSess : null;
   }
 
   ensureRoomExistsInList(appSettings.roomCode);
@@ -907,29 +943,37 @@ window.addEventListener('DOMContentLoaded', async () => {
     showTrainerLoginGate(true);
   }
 
-  // รับข้อมูล Real-time ข้ามแท็บ
+  // รับข้อมูล Real-time ข้ามแท็บ (คงห้องสอบและ activeSession ของแท็บนี้แยกอิสระจากแท็บอื่น!)
+  const syncFromCrossTabState = () => {
+    const isStudentMode = document.getElementById('view-student')?.classList.contains('active');
+    const prevStudentRoom = currentStudent.roomCode;
+    appState = loadAppState();
+    const myRoom = isStudentMode ? (prevStudentRoom || getTabRoomCode()) : getTabRoomCode();
+    const mapSess = appState.activeSessionsByRoom?.[myRoom] || null;
+    if (mapSess && (isStudentMode || isSessionVisibleToCurrentTrainer(mapSess))) {
+      appState.activeSession = mapSess;
+    } else if (appState.activeSession && String(appState.activeSession.roomCode || '').toUpperCase() !== myRoom) {
+      appState.activeSession = null;
+    }
+    renderLiveResultsTable();
+    renderQuizLibrary();
+    renderRoomsManagement();
+    renderReportsList();
+    updateStudentDetectedQuizBanner();
+    syncStudentTeacherPacedIfActive();
+  };
+
   if (liveChannel) {
     liveChannel.onmessage = (event) => {
       if (event.data && event.data.type === 'STATE_UPDATED') {
-        appState = loadAppState();
-        renderLiveResultsTable();
-        renderQuizLibrary();
-        renderRoomsManagement();
-        renderReportsList();
-        updateStudentDetectedQuizBanner();
-        syncStudentTeacherPacedIfActive();
+        syncFromCrossTabState();
       }
     };
   }
 
   window.addEventListener('storage', (e) => {
     if (e.key === STORAGE_KEY) {
-      appState = loadAppState();
-      renderLiveResultsTable();
-      renderQuizLibrary();
-      renderRoomsManagement();
-      updateStudentDetectedQuizBanner();
-      syncStudentTeacherPacedIfActive();
+      syncFromCrossTabState();
     }
   });
 
@@ -1121,12 +1165,29 @@ function loadAppState() {
     if (!parsed.studentAttemptHistory || typeof parsed.studentAttemptHistory !== 'object') {
       parsed.studentAttemptHistory = {};
     }
+    if (!parsed.activeSessionsByRoom || typeof parsed.activeSessionsByRoom !== 'object') {
+      parsed.activeSessionsByRoom = {};
+    }
+    if (parsed.activeSession && parsed.activeSession.roomCode && parsed.activeSession.status !== 'cleared' && parsed.activeSession.status !== 'finished') {
+      const rCode = String(parsed.activeSession.roomCode).toUpperCase().trim();
+      if (!parsed.activeSessionsByRoom[rCode]) {
+        parsed.activeSessionsByRoom[rCode] = parsed.activeSession;
+      }
+    }
 
     const hasOrient25 = parsed.quizzes.some(q => q.id === 'QUIZ_HANA_ORIENT_25' || q.title.includes('แบบวัดผลการปฐมนิเทศ'));
     if (!hasOrient25) {
       parsed.quizzes.unshift(getOrientation25Quiz());
     }
     parsed.quizzes = parsed.quizzes.filter(q => q.id !== 'QUIZ_LIFE_SCI_01' || parsed.quizzes.length === 1);
+
+    // ซิงค์ activeSession ประจำแท็บจาก activeSessionsByRoom
+    const curTabRoom = getTabRoomCode();
+    if (parsed.activeSessionsByRoom[curTabRoom]) {
+      parsed.activeSession = parsed.activeSessionsByRoom[curTabRoom];
+    } else if (parsed.activeSession && String(parsed.activeSession.roomCode || '').toUpperCase() !== curTabRoom) {
+      parsed.activeSession = null;
+    }
 
     // คงค่า activeSession = null ไว้หากถูกล้างหลังจากดาวน์โหลดรายงานแล้ว (เพื่อให้หน้า Live Results แสดงสถานะว่างตามรูปที่ 4)
     if (parsed.activeSession) {
@@ -1145,6 +1206,21 @@ function loadAppState() {
 
 function saveAppState(broadcast = true) {
   try {
+    // ผสาน activeSessionsByRoom จาก localStorage ล่าสุดเพื่อไม่ให้แท็บอื่นที่เปิดสอบคนละห้องถูกเขียนทับหายไป
+    const existingRaw = localStorage.getItem(STORAGE_KEY);
+    if (existingRaw) {
+      const existingParsed = JSON.parse(existingRaw);
+      const existingMap = (existingParsed && typeof existingParsed.activeSessionsByRoom === 'object') ? existingParsed.activeSessionsByRoom : {};
+      const myMap = (appState.activeSessionsByRoom && typeof appState.activeSessionsByRoom === 'object') ? appState.activeSessionsByRoom : {};
+      const mergedMap = Object.assign({}, existingMap, myMap);
+      const clearedSet = new Set(appState.clearedSessionIds || []);
+      Object.keys(mergedMap).forEach(rc => {
+        if (!mergedMap[rc] || clearedSet.has(mergedMap[rc].id) || mergedMap[rc].status === 'cleared' || mergedMap[rc].status === 'finished') {
+          delete mergedMap[rc];
+        }
+      });
+      appState.activeSessionsByRoom = mergedMap;
+    }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
   } catch (err) {
     console.warn('localStorage quota warning:', err);
@@ -1163,6 +1239,15 @@ function loadSettings() {
     if (raw) {
       const saved = JSON.parse(raw);
       appSettings = Object.assign(appSettings, saved);
+    }
+  } catch (e) {}
+  // คงค่าห้องสอบเฉพาะของแท็บนี้จาก sessionStorage หากมีอยู่แล้ว
+  try {
+    const tabRoom = sessionStorage.getItem(TAB_ROOM_STORAGE_KEY);
+    if (tabRoom && tabRoom.trim()) {
+      appSettings.roomCode = tabRoom.trim().toUpperCase();
+    } else if (appSettings.roomCode) {
+      sessionStorage.setItem(TAB_ROOM_STORAGE_KEY, String(appSettings.roomCode).toUpperCase().trim());
     }
   } catch (e) {}
   // บังคับใช้ลิงก์ Apps Script ใหม่ที่ฝังไว้เป็นค่าหลักเสมอหากยังไม่ได้เปลี่ยนเป็นลิงก์ใหม่
@@ -1308,7 +1393,7 @@ function populateRoomsDatalist() {
 }
 
 function updateRoomBadges() {
-  const code = (appSettings.roomCode || 'THANAT01').toUpperCase();
+  const code = getTabRoomCode();
   const navRoomEl = document.getElementById('navRoomName');
   if (navRoomEl) navRoomEl.textContent = code;
 
@@ -1411,20 +1496,18 @@ function createNewRoom() {
 
 function selectActiveRoom(roomCode, notify = true) {
   const code = String(roomCode || 'THANAT01').toUpperCase().trim();
-  appSettings.roomCode = code;
-  if (appState.activeSession) {
-    appState.activeSession.roomCode = code;
-    if (appSettings.gasWebAppUrl) {
-      callGoogleScript({ action: 'startSession', session: appState.activeSession });
-    }
-  }
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
-  saveAppState();
+  setTabRoomCode(code, false);
+  // สลับแท็บนี้ไปดูห้องที่เลือกโดยไม่ไปแก้ไขหรือทับห้องของแท็บอื่นที่กำลังเปิดสอบอยู่
+  const mapSess = appState.activeSessionsByRoom?.[code] || null;
+  appState.activeSession = (mapSess && isSessionVisibleToCurrentTrainer(mapSess)) ? mapSess : null;
+  saveAppState(false);
   updateRoomBadges();
   renderRoomsManagement();
+  renderQuizLibrary();
+  renderLiveResultsTable();
   renderReportsList();
   if (notify) {
-    showToast(`สลับห้องสอบที่ใช้งานเป็น "${code}" เรียบร้อยแล้ว`);
+    showToast(`สลับแท็บนี้ไปใช้งานห้อง "${code}" เรียบร้อยแล้ว`);
   }
 }
 
@@ -1895,13 +1978,12 @@ function renderBuilderQuestions() {
   listEl.innerHTML = builderQuestions.map((q, idx) => {
     let optionsHtml = '';
     if (q.type === 'MC') {
-      const letters = ['A', 'B', 'C', 'D', 'E'];
       const mcOptions = Array.isArray(q.options) && q.options.length >= 2 ? q.options : ['A. ตัวเลือก 1', 'B. ตัวเลือก 2'];
       const canRemove = mcOptions.length > 2;
       optionsHtml = `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">
           ${mcOptions.map((opt, oIdx) => {
-            const letter = letters[oIdx] || String.fromCharCode(65 + oIdx);
+            const letter = getChoiceLetter(oIdx);
             const isChecked = String(q.correctAnswer).toUpperCase() === letter;
             return `
               <div class="mc-choice-row">
@@ -1909,7 +1991,7 @@ function renderBuilderQuestions() {
                   onchange="updateBuilderQuestion(${idx}, 'correctAnswer', '${letter}')" title="ตั้งเป็นข้อที่ถูกต้อง" />
                 <span style="font-weight:700;font-size:0.84rem;width:18px;">${letter}.</span>
                 <input type="text" class="form-input" style="padding:6px 8px;font-size:0.86rem;border:none;background:transparent;"
-                  value="${escapeHtml(String(opt || '').replace(/^[A-Eก-ง][\.\)\s]+/i, ''))}"
+                  value="${escapeHtml(stripChoicePrefix(opt))}"
                   oninput="updateBuilderOption(${idx}, ${oIdx}, this.value)" />
                 <button type="button" class="mc-choice-remove-btn"
                   ${canRemove ? '' : 'disabled'}
@@ -1919,10 +2001,10 @@ function renderBuilderQuestions() {
             `;
           }).join('')}
         </div>
-        ${mcOptions.length < 5 ? `
+        ${mcOptions.length < 26 ? `
           <div style="margin-top:8px;">
             <button type="button" class="btn-outline" style="padding:4px 10px;font-size:0.76rem;color:#0284c7;border-color:#bae6fd;" onclick="addBuilderOption(${idx})">
-              + เพิ่มตัวเลือก (${letters[mcOptions.length] || ''})
+              + เพิ่มตัวเลือก (${getChoiceLetter(mcOptions.length)})
             </button>
           </div>
         ` : ''}
@@ -2127,29 +2209,25 @@ function removeBuilderOption(qIdx, optIdx) {
   if (!q || !Array.isArray(q.options) || q.options.length <= 2) {
     return showToast('ข้อสอบปรนัยต้องมีอย่างน้อย 2 ตัวเลือก');
   }
-  const letters = ['A', 'B', 'C', 'D', 'E'];
-  const curCorrectIdx = letters.indexOf(String(q.correctAnswer || 'A').toUpperCase().charAt(0));
+  const curChar = String(q.correctAnswer || 'A').toUpperCase().charCodeAt(0);
+  const curCorrectIdx = (curChar >= 65 && curChar <= 90) ? (curChar - 65) : 0;
 
   q.options.splice(optIdx, 1);
-  // จัดตัวอักษร A, B, C... ใหม่ให้ต่อเนื่องหลังตัดตัวเลือกออก
-  q.options = q.options.map((opt, i) => {
-    const cleanText = String(opt || '').replace(/^[A-Eก-ง][\.\)\s]+/i, '');
-    return `${letters[i]}. ${cleanText}`;
-  });
+  // จัดตัวอักษร A, B, C, ... ใหม่ให้ต่อเนื่องหลังตัดตัวเลือกออก
+  q.options = q.options.map((opt, i) => `${getChoiceLetter(i)}. ${stripChoicePrefix(opt)}`);
 
   if (curCorrectIdx === optIdx) {
     q.correctAnswer = 'A';
   } else if (curCorrectIdx > optIdx) {
-    q.correctAnswer = letters[curCorrectIdx - 1] || 'A';
+    q.correctAnswer = getChoiceLetter(curCorrectIdx - 1);
   }
   renderBuilderQuestions();
 }
 
 function addBuilderOption(qIdx) {
   const q = builderQuestions[qIdx];
-  if (!q || !Array.isArray(q.options) || q.options.length >= 5) return;
-  const letters = ['A', 'B', 'C', 'D', 'E'];
-  const nextLetter = letters[q.options.length];
+  if (!q || !Array.isArray(q.options) || q.options.length >= 26) return;
+  const nextLetter = getChoiceLetter(q.options.length);
   q.options.push(`${nextLetter}. ตัวเลือกที่ ${q.options.length + 1}`);
   renderBuilderQuestions();
 }
@@ -2372,9 +2450,15 @@ function parseExcelRowsToQuestions(rows) {
     const optB = row['Option B'] || row['B'] || row['ข'] || row['ตัวเลือก B'] || row[keys[2]] || '';
     const optC = row['Option C'] || row['C'] || row['ค'] || row['ตัวเลือก C'] || row[keys[3]] || '';
     const optD = row['Option D'] || row['D'] || row['ง'] || row['ตัวเลือก D'] || row[keys[4]] || '';
+    const extraOpts = [];
+    for (let cIdx = 4; cIdx < 26; cIdx++) {
+      const ch = getChoiceLetter(cIdx);
+      const val = row['Option ' + ch] || row[ch] || row['ตัวเลือก ' + ch] || '';
+      if (String(val).trim() !== '') extraOpts.push(`${ch}. ${String(val).trim()}`);
+    }
     let ans = String(row['Answer'] || row['Correct'] || row['เฉลย'] || row['คำตอบ'] || row[keys[5]] || 'A').trim();
 
-    const mapThaiToEng = { 'ก': 'A', 'ข': 'B', 'ค': 'C', 'ง': 'D' };
+    const mapThaiToEng = { 'ก': 'A', 'ข': 'B', 'ค': 'C', 'ง': 'D', 'จ': 'E', 'ฉ': 'F', 'ช': 'G', 'ซ': 'H', 'ฌ': 'I', 'ญ': 'J' };
     if (mapThaiToEng[ans]) ans = mapThaiToEng[ans];
 
     let type = 'MC';
@@ -2387,7 +2471,7 @@ function parseExcelRowsToQuestions(rows) {
       type: type,
       text: String(qText).trim(),
       options: type === 'MC'
-        ? [`A. ${optA}`, `B. ${optB}`, `C. ${optC}`, `D. ${optD}`]
+        ? [`A. ${optA}`, `B. ${optB}`, `C. ${optC}`, `D. ${optD}`, ...extraOpts]
         : (type === 'TF' ? ['True', 'False'] : []),
       correctAnswer: type === 'MC' ? ans.toUpperCase().charAt(0) : ans,
       explanation: String(row['Explanation'] || row['คำอธิบาย'] || ''),
@@ -2439,7 +2523,7 @@ function smartParseTextToQuestions(text) {
 
   const blocks = normalized.split(/\n(?=\s*(?:ข้อที่\s*\d+|ข้อ\s*\d+|\d{1,3}[\.\)\:\s]))/g);
   const questions = [];
-  const thaiToEng = { 'ก': 'A', 'ข': 'B', 'ค': 'C', 'ง': 'D', 'จ': 'E' };
+  const thaiToEng = { 'ก': 'A', 'ข': 'B', 'ค': 'C', 'ง': 'D', 'จ': 'E', 'ฉ': 'F', 'ช': 'G', 'ซ': 'H', 'ฌ': 'I', 'ญ': 'J' };
 
   blocks.forEach((block, bIdx) => {
     const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
@@ -2454,7 +2538,7 @@ function smartParseTextToQuestions(text) {
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i];
 
-      const ansMatch = line.match(/^(?:เฉลย|คำตอบ|Answer|Correct|Key)[\s\:\=\-]+([A-Eก-ง]|True|False|.+)$/i);
+      const ansMatch = line.match(/^(?:เฉลย|คำตอบ|Answer|Correct|Key)[\s\:\=\-]+([A-Zก-ญ]|True|False|.+)$/i);
       if (ansMatch) {
         let rawAns = ansMatch[1].trim().replace(/[\.\)]$/, '');
         if (thaiToEng[rawAns]) rawAns = thaiToEng[rawAns];
@@ -2462,11 +2546,14 @@ function smartParseTextToQuestions(text) {
         continue;
       }
 
-      const optMatch = line.match(/^([A-Dก-ง])[\.\)\s]+(.+)$/i);
-      if (optMatch) {
-        let keyChar = optMatch[1].toUpperCase();
-        if (thaiToEng[keyChar]) keyChar = thaiToEng[keyChar];
-        let optText = optMatch[2].trim();
+      // รองรับตัวเลือก A-Z และ ก-ญ ทั้งแบบมีจุด/วงเล็บ (C.Tombstone) และไม่มีจุด (A Insufficient solder, G Alloftheabove)
+      const optMatch = line.match(/^([A-Zก-ญ])(?:([\.\)])\s*|\s+)(.+)$/i);
+      const candKey = optMatch ? (thaiToEng[optMatch[1]] || optMatch[1].toUpperCase()) : '';
+      const hasPunct = Boolean(optMatch && optMatch[2]);
+      const expectedNext = getChoiceLetter(options.length);
+      if (optMatch && (hasPunct || candKey === expectedNext || (options.length === 0 && candKey === 'A'))) {
+        let keyChar = candKey;
+        let optText = optMatch[3].trim();
         if (optText.endsWith('*')) {
           correctAns = keyChar;
           optText = optText.replace(/\*+$/, '').trim();
@@ -2736,10 +2823,15 @@ function openLaunchQuizModal(activityType = 'quiz', preselectedQuizId = null) {
   const roomSel = document.getElementById('launchSelectRoomCode');
   if (roomSel) {
     const rooms = getVisibleRooms();
+    const curRoom = getTabRoomCode();
     roomSel.innerHTML = rooms.map(rm => {
-      const selected = String(rm.code).toUpperCase() === String(appSettings.roomCode).toUpperCase() ? 'selected' : '';
-      return `<option value="${escapeHtml(rm.code)}" ${selected}>${escapeHtml(rm.code)} — ${escapeHtml(rm.name)}</option>`;
+      const codeUp = String(rm.code).toUpperCase();
+      const liveSess = appState.activeSessionsByRoom?.[codeUp];
+      const liveTag = (liveSess && liveSess.status === 'active') ? ' [● กำลังเปิดสอบ]' : '';
+      const selected = codeUp === curRoom ? 'selected' : '';
+      return `<option value="${escapeHtml(rm.code)}" ${selected}>${escapeHtml(rm.code)} — ${escapeHtml(rm.name)}${liveTag}</option>`;
     }).join('');
+    updateLaunchRoomConflictHint();
   }
 
   const sel = document.getElementById('launchSelectQuizId');
@@ -2758,6 +2850,64 @@ function openLaunchQuizModal(activityType = 'quiz', preselectedQuizId = null) {
   document.getElementById('launchModalTitle').textContent =
     activityType === 'team' ? '🚀 Team Challenge Settings' : '📝 Launch Exam / Quiz Settings';
   openModal('launchQuizModal');
+}
+
+function updateLaunchRoomConflictHint() {
+  const roomSel = document.getElementById('launchSelectRoomCode');
+  const hintEl = document.getElementById('launchRoomConflictHint');
+  if (!roomSel || !hintEl) return;
+  const codeUp = String(roomSel.value || '').toUpperCase().trim();
+  const liveSess = appState.activeSessionsByRoom?.[codeUp];
+  if (liveSess && liveSess.status !== 'finished' && liveSess.status !== 'cleared') {
+    hintEl.style.display = 'block';
+    hintEl.innerHTML = `⚠️ ห้อง <b>${escapeHtml(codeUp)}</b> กำลังเปิดสอบ "<b>${escapeHtml(liveSess.quizTitle || '')}</b>" อยู่ — หากต้องการเปิดสอบอีกวิชาพร้อมกัน กดปุ่ม <b>+ สร้างห้องใหม่ (เปิดสอบพร้อมกัน)</b> ด้านบนได้เลย`;
+  } else {
+    hintEl.style.display = 'none';
+  }
+}
+
+function quickCreateConcurrentRoomFromLaunch() {
+  const ownerId = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
+  const baseCode = String(currentTrainer?.defaultRoom || ('HANA-' + ownerId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().substring(0, 8))).toUpperCase();
+  const existingCodes = new Set((appState.rooms || []).map(r => String(r.code || '').toUpperCase()));
+  let idx = 2;
+  let newCode = `${baseCode}-${idx}`;
+  while (existingCodes.has(newCode)) {
+    idx++;
+    newCode = `${baseCode}-${idx}`;
+  }
+  const now = new Date().toISOString();
+  const newRoom = {
+    code: newCode,
+    name: `ห้องสอบ ${newCode} (เปิดสอบคู่ขนาน)`,
+    department: currentTrainer?.department || 'Training / HRD',
+    ownerEmpId: ownerId,
+    createdAt: now,
+    updatedAt: now
+  };
+  if (!Array.isArray(appState.rooms)) appState.rooms = getDefaultRooms();
+  appState.rooms.unshift(newRoom);
+  setTabRoomCode(newCode, false);
+  saveAppState(false);
+
+  if (appSettings.gasWebAppUrl) {
+    callGoogleScript({ action: 'saveRoom', room: newRoom });
+  }
+
+  const roomSel = document.getElementById('launchSelectRoomCode');
+  if (roomSel) {
+    const rooms = getVisibleRooms();
+    roomSel.innerHTML = rooms.map(rm => {
+      const codeUp = String(rm.code).toUpperCase();
+      const liveSess = appState.activeSessionsByRoom?.[codeUp];
+      const liveTag = (liveSess && liveSess.status === 'active') ? ' [● กำลังเปิดสอบ]' : '';
+      const selected = codeUp === newCode ? 'selected' : '';
+      return `<option value="${escapeHtml(rm.code)}" ${selected}>${escapeHtml(rm.code)} — ${escapeHtml(rm.name)}${liveTag}</option>`;
+    }).join('');
+    updateLaunchRoomConflictHint();
+  }
+  renderRoomsManagement();
+  showToast(`🎉 สร้างห้องใหม่ "${newCode}" สำหรับเปิดสอบแยกแท็บพร้อมกันเรียบร้อยแล้ว!`);
 }
 
 function readLaunchModalSettings() {
@@ -2782,12 +2932,11 @@ function readLaunchModalSettings() {
 
 function confirmLaunchSelectedQuiz() {
   const quizId = document.getElementById('launchSelectQuizId').value;
-  const chosenRoom = document.getElementById('launchSelectRoomCode')?.value || appSettings.roomCode;
+  const chosenRoom = document.getElementById('launchSelectRoomCode')?.value || getTabRoomCode();
   if (!quizId) return showToast('กรุณาเลือกชุดข้อสอบก่อน');
 
   if (chosenRoom) {
-    appSettings.roomCode = chosenRoom.toUpperCase();
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+    setTabRoomCode(chosenRoom.toUpperCase(), false);
     updateRoomBadges();
   }
 
@@ -2823,9 +2972,10 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
     teacherPacedIndex: 0
   };
 
+  const targetRoom = getTabRoomCode();
   const newSession = {
     id: 'SESS_' + Date.now(),
-    roomCode: appSettings.roomCode || 'THANAT01',
+    roomCode: targetRoom,
     quizId: quiz.id,
     quizTitle: quiz.title,
     trainerUsername: getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME,
@@ -2835,6 +2985,10 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
     startedAt: new Date().toISOString()
   };
 
+  if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+    appState.activeSessionsByRoom = {};
+  }
+  appState.activeSessionsByRoom[targetRoom] = newSession;
   appState.activeSession = newSession;
   saveAppState();
   renderQuizLibrary();
@@ -3265,7 +3419,10 @@ async function finishCurrentActivity() {
     appState.clearedSessionIds.push(session.id);
   }
   const finishedSessionId = session.id;
-  const finishedRoomCode = session.roomCode;
+  const finishedRoomCode = String(session.roomCode || getTabRoomCode()).toUpperCase();
+  if (appState.activeSessionsByRoom && appState.activeSessionsByRoom[finishedRoomCode]) {
+    delete appState.activeSessionsByRoom[finishedRoomCode];
+  }
   appState.activeSession = null;
   appState.responses = (appState.responses || []).filter(r => String(r.sessionId) !== String(finishedSessionId));
 
@@ -3273,9 +3430,10 @@ async function finishCurrentActivity() {
   renderLiveResultsTable();
   renderQuizLibrary();
 
-  // พาผู้ดูแลมายังหน้า Report Detail ทันที
+  // พาผู้ดูแลมายังหน้า Report Detail และเปิดหน้าต่างโหลดข้อสอบ/ผลสอบทันที
   switchTab('reports');
   openReportDetail(reportObj.id);
+  openExportResultsModal();
   showToast('⏳ กำลังบันทึกผลสอบลงฐานข้อมูล Reports บน Google Sheets...');
 
   if (appSettings.gasWebAppUrl) {
@@ -3301,9 +3459,12 @@ function clearLiveResultsAfterExport(sessionId) {
   const active = appState.activeSession;
   if (active && (!sessionId || active.id === sessionId || active.status === 'finished')) {
     const clearedId = active.id;
-    const clearedRoom = active.roomCode;
+    const clearedRoom = String(active.roomCode || getTabRoomCode()).toUpperCase();
     if (!appState.clearedSessionIds.includes(clearedId)) {
       appState.clearedSessionIds.push(clearedId);
+    }
+    if (appState.activeSessionsByRoom && appState.activeSessionsByRoom[clearedRoom]) {
+      delete appState.activeSessionsByRoom[clearedRoom];
     }
     appState.activeSession = null;
     appState.responses = (appState.responses || []).filter(r =>
@@ -4219,14 +4380,13 @@ function renderStudentCurrentQuestion() {
 
   let inputHtml = '';
   if (q.type === 'MC') {
-    const letters = ['A', 'B', 'C', 'D', 'E'];
     const rawOpts = q.options || [];
     const order = currentStudent.optionOrderMap?.[origQIdx] || rawOpts.map((_, i) => i);
     inputHtml = order.map((origOptIdx, visualIdx) => {
       const opt = rawOpts[origOptIdx] || '';
-      const origLetter = letters[origOptIdx] || 'A';
-      const displayLetter = letters[visualIdx] || origLetter;
-      const cleanOpt = String(opt).replace(/^[A-E][\.\)\s]+/i, '');
+      const origLetter = getChoiceLetter(origOptIdx);
+      const displayLetter = getChoiceLetter(visualIdx);
+      const cleanOpt = stripChoicePrefix(opt);
       const selectedClass = currentStudent.selectedOption === origLetter ? 'selected' : '';
       return `
         <button type="button" class="student-option-btn ${selectedClass}" data-optval="${origLetter}" onclick="studentSelectOption('${origLetter}')">
@@ -4558,13 +4718,18 @@ async function pullAllDataFromGoogleSheets(notify = false) {
       appState.reports.sort((a, b) => String(b.finishedAt || '').localeCompare(String(a.finishedAt || '')));
     }
     if (Array.isArray(data.sessions) && data.sessions.length > 0) {
-      const roomSessions = data.sessions.filter(s =>
-        String(s.roomCode).toUpperCase() === String(appSettings.roomCode).toUpperCase() &&
-        s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id) &&
-        isSessionVisibleToCurrentTrainer(s)
-      );
-      if (roomSessions.length > 0) {
-        appState.activeSession = roomSessions[roomSessions.length - 1];
+      if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+        appState.activeSessionsByRoom = {};
+      }
+      data.sessions.forEach(s => {
+        if (!s || s.status === 'finished' || s.status === 'cleared' || clearedSet.has(s.id)) return;
+        const rUp = String(s.roomCode || '').toUpperCase().trim();
+        if (rUp) appState.activeSessionsByRoom[rUp] = s;
+      });
+      const myTabRoom = getTabRoomCode();
+      const mySess = appState.activeSessionsByRoom[myTabRoom];
+      if (mySess && isSessionVisibleToCurrentTrainer(mySess)) {
+        appState.activeSession = mySess;
       }
     }
     if (Array.isArray(data.responses) && appState.activeSession) {
@@ -4650,12 +4815,12 @@ async function pollLiveFromGoogleSheet(notify = false) {
   // หากหน้า Live Results ถูกล้างแล้วและไม่มี activeSession ในเครื่อง ให้ไม่ดึง session เก่ากลับมา
   if (!appState.activeSession && !notify) return;
 
-  const activeRoom = String(appSettings.roomCode || appState.activeSession?.roomCode || 'THANAT01').toUpperCase().trim();
+  const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
+  const activeRoom = (isStudentViewOpen ? (currentStudent.roomCode || getTabRoomCode()) : getTabRoomCode()).toUpperCase().trim();
   const clearedSet = new Set(appState.clearedSessionIds || []);
   const data = await callGoogleScript({ action: 'getAllData' });
   if (data && data.status === 'ok') {
     if (Array.isArray(data.sessions) && data.sessions.length > 0) {
-      const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
       const roomSessions = data.sessions.filter(s =>
         String(s.roomCode).toUpperCase() === activeRoom &&
         s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id) &&
@@ -4665,6 +4830,10 @@ async function pollLiveFromGoogleSheet(notify = false) {
         const latestSess = roomSessions[roomSessions.length - 1];
         if (appState.quizzes.some(q => q.id === latestSess.quizId)) {
           appState.activeSession = latestSess;
+          if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+            appState.activeSessionsByRoom = {};
+          }
+          appState.activeSessionsByRoom[activeRoom] = latestSess;
         }
       }
     }
@@ -5047,9 +5216,8 @@ function getOptionFullText(question, rawAnswer) {
   if (!question || rawAnswer === undefined || rawAnswer === null || rawAnswer === '') return '-';
   const ansStr = String(rawAnswer).trim();
   if (question.type === 'MC' && Array.isArray(question.options)) {
-    const letters = ['A', 'B', 'C', 'D', 'E'];
-    const letter = ansStr.toUpperCase().charAt(0);
-    const idx = letters.indexOf(letter);
+    const code = ansStr.toUpperCase().charCodeAt(0);
+    const idx = (code >= 65 && code <= 90) ? (code - 65) : -1;
     if (idx !== -1 && question.options[idx]) {
       return String(question.options[idx]);
     }
@@ -5352,10 +5520,9 @@ function buildSingleQuestionPdfBlockHtml(q, qIdx, studentAnsObj, imgSrc, options
       `;
     }).join('');
   } else if (q.type === 'MC') {
-    const letters = ['A', 'B', 'C', 'D', 'E'];
     choicesHtml = (q.options || []).map((optText, oIdx) => {
-      const letter = letters[oIdx] || String.fromCharCode(65 + oIdx);
-      const cleanLabel = String(optText).replace(/^[A-E][\.\)\s]+/i, '');
+      const letter = getChoiceLetter(oIdx);
+      const cleanLabel = stripChoicePrefix(optText);
       const isExpected = String(q.correctAnswer || '').toUpperCase().charAt(0) === letter;
       const isSelected = isAnswerKeyMode ? isExpected : (studentVal.toUpperCase().charAt(0) === letter);
       let bg = '#e5e7eb';

@@ -22,7 +22,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <!-- LZ-String (Compress Exam Data into Student URL for 100% instant mobile loading) -->
   <script src="https://cdn.jsdelivr.net/npm/lz-string@1.5.0/libs/lz-string.min.js"></script>
-  <link rel="stylesheet" href="css/style.css?v=20261208" />
+  <link rel="stylesheet" href="css/style.css?v=20261208b" />
 </head>
 <body class="studio-theme">
 
@@ -996,8 +996,14 @@
         <!-- Room & Quiz Selection Row -->
         <div class="launch-top-selectors">
           <div class="form-group" style="margin-bottom:0;">
-            <label>ห้องสอบ (Room Code)</label>
-            <select id="launchSelectRoomCode" class="form-select"></select>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+              <label style="margin-bottom:0;">ห้องสอบ (Room Code)</label>
+              <button type="button" class="btn-outline" onclick="quickCreateConcurrentRoomFromLaunch()" style="padding:2px 8px;font-size:0.74rem;color:#0284c7;border-color:#bae6fd;">
+                + สร้างห้องใหม่ (เปิดสอบพร้อมกัน)
+              </button>
+            </div>
+            <select id="launchSelectRoomCode" class="form-select" onchange="updateLaunchRoomConflictHint()"></select>
+            <div id="launchRoomConflictHint" style="display:none;margin-top:5px;font-size:0.76rem;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;padding:4px 8px;"></div>
           </div>
           <div class="form-group" style="margin-bottom:0;">
             <label>ชุดข้อสอบ (Exam / Quiz)</label>
@@ -1466,6 +1472,6 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/app.js?v=20261208"></script>
+  <script src="js/app.js?v=20261208b"></script>
 </body>
 </html>
