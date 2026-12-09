@@ -54,8 +54,14 @@
   padding: 0;
 }
 
+html {
+  font-size: 18px;
+}
+
 body {
   font-family: 'TH K2D July8', 'Prompt', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 1rem;
+  font-weight: 600;
   background-color: var(--soc-bg);
   color: var(--soc-text);
   min-height: 100vh;
@@ -2234,6 +2240,181 @@ body.studio-theme .report-stat-card {
 
 .admin-users-table tr:hover td {
   background: #f8fafc;
+}
+
+/* ================= LIVE TOP 1-3 TROPHY LEADERBOARD ================= */
+.live-leaderboard-bar {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  background: linear-gradient(135deg, #fffbeb 0%, #fefce8 55%, #f0f9ff 100%);
+  border: 1px solid #fde68a;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px rgba(245, 158, 11, 0.08);
+}
+
+.live-leaderboard-title {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: #92400e;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-leaderboard-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.live-top-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+.live-top-card.rank-1 {
+  border-color: #f59e0b;
+  background: linear-gradient(135deg, #fffbeb 0%, #ffffff 100%);
+}
+
+.live-top-card.rank-2 {
+  border-color: #94a3b8;
+  background: linear-gradient(135deg, #f8fafc 0%, #ffffff 100%);
+}
+
+.live-top-card.rank-3 {
+  border-color: #d97706;
+  background: linear-gradient(135deg, #fff7ed 0%, #ffffff 100%);
+}
+
+.live-top-trophy {
+  font-size: 1.55rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.live-top-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.live-top-rank-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #b45309;
+}
+
+.live-top-name {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-top-meta {
+  font-size: 0.78rem;
+  color: #475569;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ================= PER-CHOICE OPTION IMAGES (BUILDER & STUDENT) ================= */
+.mc-choice-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+
+.mc-choice-wrap .mc-choice-row {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.mc-choice-img-btn {
+  border: 1px dashed #93c5fd;
+  background: #eff6ff;
+  color: #1e40af;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 0.74rem;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.mc-choice-img-btn:hover {
+  background: #dbeafe;
+}
+
+.mc-choice-img-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  background: #f8fafc;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+}
+
+.mc-choice-thumb {
+  width: 48px;
+  height: 48px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  cursor: zoom-in;
+}
+
+.stu-options-image-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  gap: 10px;
+}
+
+.stu-options-image-grid .student-option-btn {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 10px;
+  gap: 8px;
+  margin-bottom: 0;
+}
+
+.stu-option-image {
+  max-width: 100%;
+  max-height: 120px;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  padding: 4px;
+}
+
+@media (max-width: 768px) {
+  .live-leaderboard-grid {
+    grid-template-columns: 1fr;
+  }
+  .stu-options-image-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 768px) {

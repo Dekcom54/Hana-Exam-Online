@@ -22,7 +22,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <!-- LZ-String (Compress Exam Data into Student URL for 100% instant mobile loading) -->
   <script src="https://cdn.jsdelivr.net/npm/lz-string@1.5.0/libs/lz-string.min.js"></script>
-  <link rel="stylesheet" href="css/style.css?v=20261208c" />
+  <link rel="stylesheet" href="css/style.css?v=20261209" />
 </head>
 <body class="studio-theme">
 
@@ -461,6 +461,9 @@
           </div>
         </div>
 
+        <!-- Top 1-3 Highest Score & Fastest Finishers Leaderboard -->
+        <div id="liveTopLeaderboardBar" class="live-leaderboard-bar" style="display:none;"></div>
+
         <!-- Matrix Table -->
         <div class="live-matrix-scroll">
           <table class="live-matrix-table">
@@ -632,7 +635,10 @@
             </label>
           </div>
 
-          <!-- Matrix Table -->
+          <!-- Top 1-3 Highest Score & Fastest Finishers Leaderboard -->
+        <div id="liveTopLeaderboardBar" class="live-leaderboard-bar" style="display:none;"></div>
+
+        <!-- Matrix Table -->
           <div class="live-results-card" style="padding:18px;">
             <div class="live-matrix-scroll">
               <table class="live-matrix-table">
@@ -1472,6 +1478,6 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/app.js?v=20261208c"></script>
+  <script src="js/app.js?v=20261209"></script>
 </body>
 </html>

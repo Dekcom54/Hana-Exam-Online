@@ -1014,13 +1014,23 @@ function buildEmbeddedStudentUrl(roomCode) {
             const rawImg = String(item.imageUrl || '').trim();
             const dId = extractDriveFileId(rawImg);
             const compactImg = dId ? ('gd:' + dId) : (rawImg.startsWith('http') ? rawImg : '');
-            return [
+            const rawOptImgs = Array.isArray(item.optionImages) ? item.optionImages : [];
+            const compactOptImgs = rawOptImgs.map(u => {
+              const s = String(u || '').trim();
+              const odId = extractDriveFileId(s);
+              return odId ? ('gd:' + odId) : (s.startsWith('http') ? s : '');
+            });
+            const rowTuple = [
               item.type || 'TF',
               item.text || '',
               item.options || [],
               item.correctAnswer ?? 'True',
               compactImg
             ];
+            if (compactOptImgs.some(Boolean)) {
+              rowTuple.push(compactOptImgs);
+            }
+            return rowTuple;
           })
         }
       };
@@ -1057,6 +1067,15 @@ function importExamFromUrlParam(encodedStr) {
           const driveId = imgVal.slice(3).trim();
           imgVal = driveId ? `https://drive.google.com/thumbnail?id=${driveId}&sz=w1200` : '';
         }
+        const rawOptImgs = Array.isArray(arr[5]) ? arr[5] : [];
+        const optImgs = rawOptImgs.map(u => {
+          let s = String(u || '').trim();
+          if (s.startsWith('gd:')) {
+            const dId = s.slice(3).trim();
+            s = dId ? `https://drive.google.com/thumbnail?id=${dId}&sz=w1200` : '';
+          }
+          return s;
+        });
         return {
           id: (data.q.id || 'Q') + '_' + (idx + 1),
           type: arr[0] || 'TF',
@@ -1064,6 +1083,7 @@ function importExamFromUrlParam(encodedStr) {
           options: Array.isArray(arr[2]) && arr[2].length > 0 ? arr[2] : (arr[0] === 'TF' ? ['True', 'False'] : []),
           correctAnswer: arr[3] !== undefined ? arr[3] : 'True',
           imageUrl: imgVal,
+          optionImages: optImgs,
           points: 1
         };
       })
@@ -1979,24 +1999,41 @@ function renderBuilderQuestions() {
     let optionsHtml = '';
     if (q.type === 'MC') {
       const mcOptions = Array.isArray(q.options) && q.options.length >= 2 ? q.options : ['A. ตัวเลือก 1', 'B. ตัวเลือก 2'];
+      const optImages = Array.isArray(q.optionImages) ? q.optionImages : [];
       const canRemove = mcOptions.length > 2;
       optionsHtml = `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">
           ${mcOptions.map((opt, oIdx) => {
             const letter = getChoiceLetter(oIdx);
             const isChecked = String(q.correctAnswer).toUpperCase() === letter;
+            const rawOptImg = optImages[oIdx] || '';
+            const dispOptImg = rawOptImg ? getDisplayImageUrl(rawOptImg) : '';
             return `
-              <div class="mc-choice-row">
-                <input type="radio" name="correct_${idx}" ${isChecked ? 'checked' : ''}
-                  onchange="updateBuilderQuestion(${idx}, 'correctAnswer', '${letter}')" title="ตั้งเป็นข้อที่ถูกต้อง" />
-                <span style="font-weight:700;font-size:0.84rem;width:18px;">${letter}.</span>
-                <input type="text" class="form-input" style="padding:6px 8px;font-size:0.86rem;border:none;background:transparent;"
-                  value="${escapeHtml(stripChoicePrefix(opt))}"
-                  oninput="updateBuilderOption(${idx}, ${oIdx}, this.value)" />
-                <button type="button" class="mc-choice-remove-btn"
-                  ${canRemove ? '' : 'disabled'}
-                  onclick="removeBuilderOption(${idx}, ${oIdx})"
-                  title="${canRemove ? 'ตัดตัวเลือกนี้ออก (เหลืออย่างน้อย 2 ตัวเลือก)' : 'ต้องมีอย่างน้อย 2 ตัวเลือก'}">✕</button>
+              <div class="mc-choice-wrap">
+                <div class="mc-choice-row">
+                  <input type="radio" name="correct_${idx}" ${isChecked ? 'checked' : ''}
+                    onchange="updateBuilderQuestion(${idx}, 'correctAnswer', '${letter}')" title="ตั้งเป็นข้อที่ถูกต้อง" />
+                  <span style="font-weight:700;font-size:0.88rem;width:20px;">${letter}.</span>
+                  <input type="text" class="form-input" style="padding:6px 8px;font-size:0.9rem;border:none;background:transparent;"
+                    value="${escapeHtml(stripChoicePrefix(opt))}"
+                    oninput="updateBuilderOption(${idx}, ${oIdx}, this.value)" />
+                  <label class="mc-choice-img-btn" title="เพิ่ม/เปลี่ยนรูปภาพในตัวเลือก ${letter}">
+                    📷${rawOptImg ? '' : ' รูป'}
+                    <input type="file" accept="image/*" style="display:none;" onchange="handleBuilderOptionImageUpload(${idx}, ${oIdx}, event)" />
+                  </label>
+                  <button type="button" class="mc-choice-remove-btn"
+                    ${canRemove ? '' : 'disabled'}
+                    onclick="removeBuilderOption(${idx}, ${oIdx})"
+                    title="${canRemove ? 'ตัดตัวเลือกนี้ออก (เหลืออย่างน้อย 2 ตัวเลือก)' : 'ต้องมีอย่างน้อย 2 ตัวเลือก'}">✕</button>
+                </div>
+                ${rawOptImg ? `
+                  <div class="mc-choice-img-preview">
+                    <img src="${escapeHtml(dispOptImg)}" data-orig-url="${escapeHtml(rawOptImg)}" referrerpolicy="no-referrer" onerror="handleQuestionImageError(this)"
+                      class="mc-choice-thumb" onclick="openImageLightbox('${escapeHtml(rawOptImg)}')" title="คลิกเพื่อดูรูปตัวเลือก ${letter}" />
+                    <span style="font-size:0.74rem;color:#0369a1;font-weight:600;flex:1;">รูปตัวเลือก ${letter}</span>
+                    <button type="button" class="btn-outline" style="padding:2px 6px;font-size:0.72rem;color:#dc2626;" onclick="removeBuilderOptionImage(${idx}, ${oIdx})" title="ลบรูปตัวเลือก ${letter}">🗑</button>
+                  </div>
+                ` : ''}
               </div>
             `;
           }).join('')}
@@ -2213,6 +2250,9 @@ function removeBuilderOption(qIdx, optIdx) {
   const curCorrectIdx = (curChar >= 65 && curChar <= 90) ? (curChar - 65) : 0;
 
   q.options.splice(optIdx, 1);
+  if (Array.isArray(q.optionImages)) {
+    q.optionImages.splice(optIdx, 1);
+  }
   // จัดตัวอักษร A, B, C, ... ใหม่ให้ต่อเนื่องหลังตัดตัวเลือกออก
   q.options = q.options.map((opt, i) => `${getChoiceLetter(i)}. ${stripChoicePrefix(opt)}`);
 
@@ -2229,6 +2269,57 @@ function addBuilderOption(qIdx) {
   if (!q || !Array.isArray(q.options) || q.options.length >= 26) return;
   const nextLetter = getChoiceLetter(q.options.length);
   q.options.push(`${nextLetter}. ตัวเลือกที่ ${q.options.length + 1}`);
+  if (Array.isArray(q.optionImages)) {
+    q.optionImages.push('');
+  }
+  renderBuilderQuestions();
+}
+
+async function handleBuilderOptionImageUpload(qIdx, optIdx, event) {
+  const file = event.target.files?.[0];
+  const q = builderQuestions[qIdx];
+  if (!file || !q) return;
+  const quizTitle = (document.getElementById('builderQuizTitle')?.value || '').trim() || 'ชุดข้อสอบออนไลน์';
+  const letter = getChoiceLetter(optIdx);
+
+  try {
+    const { dataUrl, mimeType } = await compressImageFileToDataUrl(file, 650, 0.82);
+    if (!Array.isArray(q.optionImages)) q.optionImages = [];
+    q.optionImages[optIdx] = dataUrl;
+    renderBuilderQuestions();
+
+    if (appSettings.gasWebAppUrl) {
+      showToast(`⏳ กำลังอัปโหลดรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1}...`);
+      const res = await callGoogleScript({
+        action: 'uploadQuestionImage',
+        quizTitle: quizTitle,
+        questionNum: `${qIdx + 1}_Opt${letter}`,
+        fileName: `Q${qIdx + 1}_Opt${letter}_${file.name}`,
+        mimeType: mimeType,
+        base64Data: dataUrl,
+        rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+      });
+      if (res && res.status === 'ok' && res.imageUrl && builderQuestions[qIdx]) {
+        if (!Array.isArray(builderQuestions[qIdx].optionImages)) builderQuestions[qIdx].optionImages = [];
+        builderQuestions[qIdx].optionImages[optIdx] = res.imageUrl;
+        localImageDataUrlCache[res.imageUrl] = dataUrl;
+        if (res.fileId) localImageDataUrlCache[res.fileId] = dataUrl;
+        renderBuilderQuestions();
+        showToast(`☁️ อัปโหลดรูปตัวเลือก ${letter} สำเร็จ!`);
+      }
+    } else {
+      showToast(`🖼️ แนบรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} เรียบร้อยแล้ว`);
+    }
+  } catch (err) {
+    console.error(err);
+    showToast('ไม่สามารถอ่านไฟล์รูปภาพตัวเลือกได้: ' + err.message);
+  }
+}
+
+function removeBuilderOptionImage(qIdx, optIdx) {
+  const q = builderQuestions[qIdx];
+  if (!q || !Array.isArray(q.optionImages)) return;
+  q.optionImages[optIdx] = '';
   renderBuilderQuestions();
 }
 
@@ -2350,6 +2441,29 @@ async function saveBuilderQuiz() {
           qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
         } else {
           failedImgCount++;
+        }
+      }
+      // อัปโหลดรูปภาพในตัวเลือกคำตอบ (optionImages) ขึ้น Google Drive หากยังเป็น Base64
+      if (qItem && Array.isArray(qItem.optionImages)) {
+        for (let oi = 0; oi < qItem.optionImages.length; oi++) {
+          const oImg = qItem.optionImages[oi];
+          if (oImg && typeof oImg === 'string' && oImg.startsWith('data:image/')) {
+            const letter = getChoiceLetter(oi);
+            const upOpt = await callGoogleScript({
+              action: 'uploadQuestionImage',
+              quizTitle: savedQuiz.title,
+              questionNum: `${qi + 1}_Opt${letter}`,
+              fileName: `Q${qi + 1}_Opt${letter}_image.jpg`,
+              mimeType: 'image/jpeg',
+              base64Data: oImg,
+              rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+            });
+            if (upOpt && upOpt.status === 'ok' && upOpt.imageUrl) {
+              localImageDataUrlCache[upOpt.imageUrl] = oImg;
+              if (upOpt.fileId) localImageDataUrlCache[upOpt.fileId] = oImg;
+              qItem.optionImages[oi] = upOpt.imageUrl;
+            }
+          }
         }
       }
     }
@@ -3246,6 +3360,8 @@ function renderLiveResultsTable() {
   const showResponses = document.getElementById('toggleShowResponses')?.checked ?? true;
   const showResults = document.getElementById('toggleShowResults')?.checked ?? true;
 
+  renderLiveTopLeaderboard(responses, { showNames, showResults });
+
   renderMatrixIntoElements(
     document.getElementById('liveTableHead'),
     document.getElementById('liveTableBody'),
@@ -3253,6 +3369,77 @@ function renderLiveResultsTable() {
     responses,
     { showNames, showResponses, showResults, showMonitoringBadge: Boolean(session.settings?.activityMonitoring) }
   );
+}
+
+function formatDurationThaiShort(ms) {
+  const sec = Math.max(1, Math.round(Number(ms || 0) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m === 0) return `${s} วิ`;
+  return s > 0 ? `${m} นาที ${s} วิ` : `${m} นาที`;
+}
+
+function renderLiveTopLeaderboard(responses, opts = {}) {
+  const bar = document.getElementById('liveTopLeaderboardBar');
+  if (!bar) return;
+  const { showNames = true, showResults = true } = opts;
+
+  const list = Array.isArray(responses) ? responses.filter(r => r && (r.completed || Object.keys(r.answers || {}).length > 0)) : [];
+  if (!showResults || list.length === 0) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    return;
+  }
+
+  // จัดอันดับ: 1) ผู้ที่สอบเสร็จแล้วมาก่อน 2) คะแนน % สูงสุด 3) จำนวนข้อถูก 4) ใช้เวลาน้อยที่สุด (เร็วที่สุด) 5) เวลาส่งก่อน
+  const ranked = list.slice().sort((a, b) => {
+    const compDiff = (b.completed ? 1 : 0) - (a.completed ? 1 : 0);
+    if (compDiff !== 0) return compDiff;
+    const pctDiff = Number(b.percent || 0) - Number(a.percent || 0);
+    if (pctDiff !== 0) return pctDiff;
+    const scoreDiff = Number(b.score || 0) - Number(a.score || 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    const elA = Number(a.elapsedMs || 0) > 0 ? Number(a.elapsedMs) : Number.MAX_SAFE_INTEGER;
+    const elB = Number(b.elapsedMs || 0) > 0 ? Number(b.elapsedMs) : Number.MAX_SAFE_INTEGER;
+    if (elA !== elB) return elA - elB;
+    return String(a.finishedAt || a.updatedAt || '').localeCompare(String(b.finishedAt || b.updatedAt || ''));
+  });
+
+  const top3 = ranked.slice(0, 3);
+  const trophies = ['🏆', '🥈', '🥉'];
+  const rankTitles = ['อันดับ 1 (สูงสุด & เร็วสุด)', 'อันดับ 2', 'อันดับ 3'];
+
+  bar.style.display = 'block';
+  bar.innerHTML = `
+    <div class="live-leaderboard-title">
+      <span>🏆</span>
+      <span>Top 1–3 คะแนนสูงสุด &amp; ทำข้อสอบเร็วที่สุด</span>
+    </div>
+    <div class="live-leaderboard-grid">
+      ${top3.map((r, i) => {
+        const idxInOrig = responses.indexOf(r);
+        const displayName = showNames ? (r.studentName || '-') : `Examinee #${idxInOrig + 1}`;
+        const pct = Number(r.percent || 0);
+        const timeText = Number(r.elapsedMs || 0) > 0
+          ? `⏱ ${formatDurationThaiShort(r.elapsedMs)}`
+          : (r.completed ? '✓ ส่งแล้ว' : '⏳ กำลังทำ');
+        return `
+          <div class="live-top-card rank-${i + 1}">
+            <div class="live-top-trophy">${trophies[i]}</div>
+            <div class="live-top-info">
+              <div class="live-top-rank-label">${rankTitles[i]}</div>
+              <div class="live-top-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</div>
+              <div class="live-top-meta">
+                <span style="font-weight:700;color:#16a34a;">${pct}%</span>
+                <span>•</span>
+                <span>${timeText}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
 }
 
 function renderMatrixIntoElements(thead, tbody, questions, responses, opts = {}) {
@@ -3959,6 +4146,7 @@ function saveStudentLocalProgress(sessionId, stuObj, isCompleted = false) {
       remainingSeconds: Number(stuObj.remainingSeconds || 0),
       tabSwitches: Number(stuObj.tabSwitches || 0),
       monitoringLog: stuObj.monitoringLog || [],
+      startedAt: stuObj.startedAt || '',
       completed: Boolean(isCompleted),
       savedAt: new Date().toISOString()
     };
@@ -4184,6 +4372,9 @@ async function studentEnterRoom() {
   }
 
   const resolvedDept = department || localProg?.department || existing?.department || '';
+  const examStartedAt = (!isPreviouslyCompleted && (localProg?.startedAt || existing?.startedAt))
+    ? (localProg?.startedAt || existing?.startedAt)
+    : new Date().toISOString();
   stopStudentExamGuards();
 
   currentStudent = {
@@ -4193,6 +4384,7 @@ async function studentEnterRoom() {
     department: resolvedDept,
     teamName: teamName,
     roomCode: room,
+    startedAt: examStartedAt,
     currentIndex: startDisplayIdx,
     questionOrder: questionOrder,
     optionOrderMap: optionOrderMap,
@@ -4236,6 +4428,7 @@ async function studentEnterRoom() {
       attemptCount: attemptCount,
       tabSwitches: currentStudent.tabSwitches,
       monitoringLog: currentStudent.monitoringLog,
+      startedAt: currentStudent.startedAt,
       completed: false,
       updatedAt: new Date().toISOString()
     };
@@ -4265,6 +4458,9 @@ async function studentEnterRoom() {
       existing.answers = {};
       existing.score = 0;
       existing.percent = 0;
+      existing.startedAt = currentStudent.startedAt;
+      existing.finishedAt = '';
+      existing.elapsedMs = 0;
       existing.completed = false;
       currentStudent.answers = {};
       currentStudent.currentIndex = 0;
@@ -4383,20 +4579,28 @@ function renderStudentCurrentQuestion() {
   let inputHtml = '';
   if (q.type === 'MC') {
     const rawOpts = q.options || [];
+    const optImgs = Array.isArray(q.optionImages) ? q.optionImages : [];
+    const hasAnyOptImages = optImgs.some(u => Boolean(u && String(u).trim()));
     const order = currentStudent.optionOrderMap?.[origQIdx] || rawOpts.map((_, i) => i);
-    inputHtml = order.map((origOptIdx, visualIdx) => {
+    const buttonsHtml = order.map((origOptIdx, visualIdx) => {
       const opt = rawOpts[origOptIdx] || '';
       const origLetter = getChoiceLetter(origOptIdx);
       const displayLetter = getChoiceLetter(visualIdx);
       const cleanOpt = stripChoicePrefix(opt);
+      const optImgRaw = optImgs[origOptIdx] || '';
+      const optImgHtml = optImgRaw
+        ? `<img src="${escapeHtml(getDisplayImageUrl(optImgRaw))}" data-orig-url="${escapeHtml(optImgRaw)}" referrerpolicy="no-referrer" loading="eager" onerror="handleQuestionImageError(this)" class="stu-option-image" />`
+        : '';
       const selectedClass = currentStudent.selectedOption === origLetter ? 'selected' : '';
       return `
         <button type="button" class="student-option-btn ${selectedClass}" data-optval="${origLetter}" onclick="studentSelectOption('${origLetter}')">
           <span class="option-letter-badge">${displayLetter}</span>
-          <span>${escapeHtml(cleanOpt)}</span>
+          ${optImgHtml}
+          ${cleanOpt ? `<span>${escapeHtml(cleanOpt)}</span>` : ''}
         </button>
       `;
     }).join('');
+    inputHtml = hasAnyOptImages ? `<div class="stu-options-image-grid">${buttonsHtml}</div>` : buttonsHtml;
   } else if (q.type === 'TF') {
     inputHtml = ['True', 'False'].map(val => {
       const selectedClass = currentStudent.selectedOption === val ? 'selected' : '';
@@ -4558,7 +4762,16 @@ function finishStudentExam() {
     session && String(r.sessionId) === String(session.id) && r.studentId === currentStudent.id
   );
   if (resp) {
+    const finishIso = new Date().toISOString();
+    const startMs = Date.parse(resp.startedAt || currentStudent.startedAt || '');
+    const finishMs = Date.parse(finishIso);
+    const elapsedMs = (!isNaN(startMs) && !isNaN(finishMs) && finishMs >= startMs)
+      ? Math.max(1000, finishMs - startMs)
+      : 0;
     resp.completed = true;
+    resp.startedAt = resp.startedAt || currentStudent.startedAt || finishIso;
+    resp.finishedAt = finishIso;
+    resp.elapsedMs = elapsedMs;
     recalculateStudentScore(resp, quiz);
     resp.passCriteria = passCriteria;
 
@@ -5522,9 +5735,11 @@ function buildSingleQuestionPdfBlockHtml(q, qIdx, studentAnsObj, imgSrc, options
       `;
     }).join('');
   } else if (q.type === 'MC') {
+    const optImgs = Array.isArray(q.optionImages) ? q.optionImages : [];
     choicesHtml = (q.options || []).map((optText, oIdx) => {
       const letter = getChoiceLetter(oIdx);
       const cleanLabel = stripChoicePrefix(optText);
+      const optImgSrc = optImgs[oIdx] ? getDisplayImageUrl(optImgs[oIdx]) : '';
       const isExpected = String(q.correctAnswer || '').toUpperCase().charAt(0) === letter;
       const isSelected = isAnswerKeyMode ? isExpected : (studentVal.toUpperCase().charAt(0) === letter);
       let bg = '#e5e7eb';
@@ -5544,7 +5759,10 @@ function buildSingleQuestionPdfBlockHtml(q, qIdx, studentAnsObj, imgSrc, options
       return `
         <div style="display:flex;align-items:flex-start;gap:10px;margin-bottom:7px;">
           <span style="width:22px;height:22px;border-radius:50%;background:${bg};color:${fg};display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex-shrink:0;margin-top:1px;">${letter}</span>
-          <span style="font-size:13.5px;color:#111827;line-height:1.45;">${escapeHtml(cleanLabel)}${extraTag}</span>
+          <div>
+            <span style="font-size:13.5px;color:#111827;line-height:1.45;">${escapeHtml(cleanLabel)}${extraTag}</span>
+            ${optImgSrc ? `<div style="margin-top:4px;"><img src="${escapeHtml(optImgSrc)}" crossorigin="anonymous" style="max-width:90px;max-height:70px;object-fit:contain;border:1px solid #e5e7eb;border-radius:4px;" /></div>` : ''}
+          </div>
         </div>
       `;
     }).join('');
