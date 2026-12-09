@@ -1,3 +1,32 @@
+@font-face {
+  font-family: 'TH K2D July8';
+  src: url('../assets/fonts/TH-K2D-July8.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'TH K2D July8';
+  src: url('../assets/fonts/TH-K2D-July8-Bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'TH K2D July8';
+  src: url('../assets/fonts/TH-K2D-July8-Italic.ttf') format('truetype');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'TH K2D July8';
+  src: url('../assets/fonts/TH-K2D-July8-Bold-Italic.ttf') format('truetype');
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
 :root {
   --soc-orange: #0284c7;
   --soc-orange-hover: #0369a1;
@@ -26,7 +55,7 @@
 }
 
 body {
-  font-family: 'Prompt', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: 'TH K2D July8', 'Prompt', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   background-color: var(--soc-bg);
   color: var(--soc-text);
   min-height: 100vh;

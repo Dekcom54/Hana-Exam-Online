@@ -4257,6 +4257,8 @@ async function studentEnterRoom() {
         };
       }
       const h = appState.studentAttemptHistory[histKey];
+      existing.id = 'RESP_' + Date.now();
+      existing.isNewAttempt = true;
       existing.attemptCount = (h.completedCount || 1) + 1;
       existing.firstAttemptPercent = h.firstAttemptPercent;
       existing.passedPercent = h.passedPercent;
@@ -5570,7 +5572,7 @@ function buildSingleQuestionPdfBlockHtml(q, qIdx, studentAnsObj, imgSrc, options
   ` : '';
 
   return `
-    <div class="pdf-q-block" style="display:flex;align-items:flex-start;gap:14px;padding:12px 0 18px;font-family:'Sarabun','Prompt','Inter',sans-serif;">
+    <div class="pdf-q-block" style="display:flex;align-items:flex-start;gap:14px;padding:12px 0 18px;font-family:'TH K2D July8','Sarabun','Prompt','Inter',sans-serif;">
       <!-- Check / X indicator -->
       <div style="width:26px;flex-shrink:0;padding-top:2px;">
         ${statusIconHtml}
@@ -5620,7 +5622,7 @@ async function renderPaginatedHtmlBlocksToPdfBlob(headerHtml, blockHtmlList) {
     page.style.padding = `${PAD_Y}px ${PAD_X}px`;
     page.style.background = '#ffffff';
     page.style.boxSizing = 'border-box';
-    page.style.fontFamily = "'Sarabun', 'Prompt', 'Inter', sans-serif";
+    page.style.fontFamily = "'TH K2D July8', 'Sarabun', 'Prompt', 'Inter', sans-serif";
     page.style.color = '#111827';
     page.style.overflow = 'hidden';
     if (isFirstPage && headerHtml) {
