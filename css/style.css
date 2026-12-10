@@ -1,29 +1,29 @@
 @font-face {
-  font-family: 'TH K2D July8';
-  src: url('../assets/fonts/TH-K2D-July8.ttf') format('truetype');
+  font-family: 'Anuphan';
+  src: url('../assets/fonts/Anuphan-Regular.ttf') format('truetype');
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'TH K2D July8';
-  src: url('../assets/fonts/TH-K2D-July8-Bold.ttf') format('truetype');
-  font-weight: 700;
+  font-family: 'Anuphan';
+  src: url('../assets/fonts/Anuphan-Medium.ttf') format('truetype');
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'TH K2D July8';
-  src: url('../assets/fonts/TH-K2D-July8-Italic.ttf') format('truetype');
-  font-weight: 400;
-  font-style: italic;
+  font-family: 'Anuphan';
+  src: url('../assets/fonts/Anuphan-SemiBold.ttf') format('truetype');
+  font-weight: 600;
+  font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: 'TH K2D July8';
-  src: url('../assets/fonts/TH-K2D-July8-Bold-Italic.ttf') format('truetype');
+  font-family: 'Anuphan';
+  src: url('../assets/fonts/Anuphan-Bold.ttf') format('truetype');
   font-weight: 700;
-  font-style: italic;
+  font-style: normal;
   font-display: swap;
 }
 
@@ -55,13 +55,13 @@
 }
 
 html {
-  font-size: 18px;
+  font-size: 16.5px;
 }
 
 body {
-  font-family: 'TH K2D July8', 'Prompt', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: 'Anuphan', 'Prompt', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 1rem;
-  font-weight: 600;
+  font-weight: 500;
   background-color: var(--soc-bg);
   color: var(--soc-text);
   min-height: 100vh;

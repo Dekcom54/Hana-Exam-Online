@@ -57,6 +57,11 @@ function stripChoicePrefix(optText) {
   return String(optText || '').replace(/^[A-Zก-ฮ][\.\)]\s*/i, '');
 }
 
+function isDefaultPlaceholderOptionText(optText) {
+  const clean = stripChoicePrefix(optText).trim();
+  return /^ตัวเลือก(?:ที่)?\s*\d*$/i.test(clean);
+}
+
 // ตั้งค่า PDF.js worker
 if (window.pdfjsLib) {
   window.pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -230,8 +235,8 @@ function getInitialSeedState() {
       settings: {
         deliveryMethod: 'instant_feedback',
         requireNames: true,
-        shuffle: false,
-        shuffleAnswers: false,
+        shuffle: true,
+        shuffleAnswers: true,
         instantFeedback: true,
         showFinalScore: true,
         oneAttempt: false,
@@ -1035,7 +1040,7 @@ function buildEmbeddedStudentUrl(roomCode) {
         }
       };
       const compressed = LZString.compressToEncodedURIComponent(JSON.stringify(compactPayload));
-      if (compressed && compressed.length < 6500) {
+      if (compressed && compressed.length < 14000) {
         url += `&exam=${compressed}`;
       }
     }
@@ -1102,7 +1107,8 @@ function importExamFromUrlParam(encodedStr) {
       deliveryMethod: 'instant_feedback',
       requireNames: true,
       instantFeedback: data.s?.fb ?? true,
-      shuffle: data.s?.sh ?? false,
+      shuffle: data.s?.sh ?? true,
+      shuffleAnswers: true,
       showFinalScore: true
     };
     appState.activeSession = {
@@ -1270,9 +1276,11 @@ function loadSettings() {
       sessionStorage.setItem(TAB_ROOM_STORAGE_KEY, String(appSettings.roomCode).toUpperCase().trim());
     }
   } catch (e) {}
-  // บังคับใช้ลิงก์ Apps Script ใหม่ที่ฝังไว้เป็นค่าหลักเสมอหากยังไม่ได้เปลี่ยนเป็นลิงก์ใหม่
-  if (!appSettings.gasWebAppUrl || !appSettings.gasWebAppUrl.includes('AKfycbzSEMEiZ33E0FEhCmQmgsxueaTijfJNXDG_R_B54ix59EBRBN0TcSa3VfWSM1LbrCkE')) {
-    appSettings.gasWebAppUrl = DEFAULT_GAS_WEB_APP_URL;
+  // ใช้ลิงก์ Apps Script หลักโดยอัตโนมัติสำหรับผู้สอนและผู้เข้าสอบทุกคน (ยกเว้นกรณี Admin ตั้งค่าลิงก์ใหม่ไว้เองในหน้า Settings)
+  if (!appSettings.customGasUrlSaved) {
+    if (!appSettings.gasWebAppUrl || !appSettings.gasWebAppUrl.includes('AKfycbzSEMEiZ33E0FEhCmQmgsxueaTijfJNXDG_R_B54ix59EBRBN0TcSa3VfWSM1LbrCkE')) {
+      appSettings.gasWebAppUrl = DEFAULT_GAS_WEB_APP_URL;
+    }
   }
   appSettings.sheetDocUrl = 'https://docs.google.com/spreadsheets/d/1vPV2GXeJLxlCXrMkbHUSVWUZyLSDT4SnjjhxOEIALGQ/edit';
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
@@ -1290,6 +1298,7 @@ function loadSettings() {
 function saveAppSettings() {
   appSettings.sheetDocUrl = document.getElementById('settingSheetDocUrl').value.trim() || 'https://docs.google.com/spreadsheets/u/0/';
   appSettings.gasWebAppUrl = document.getElementById('settingGasWebAppUrl').value.trim();
+  appSettings.customGasUrlSaved = true;
   appSettings.geminiApiKey = document.getElementById('settingGeminiKey').value.trim();
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
   updateDbStatusIndicator();
@@ -1811,11 +1820,12 @@ function duplicateQuiz(quizId) {
   copy.createdBy = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
   copy.shareCode = 'HANA-' + Math.floor(100000 + Math.random() * 900000);
   copy.updatedAt = new Date().toISOString();
+  delete copy._cloudSyncedFingerprint;
   appState.quizzes.unshift(copy);
   saveAppState();
   renderQuizLibrary();
-  syncQuizToGoogleSheet(copy);
-  showToast('คัดลอกชุดข้อสอบเรียบร้อยแล้ว');
+  ensureQuizSyncedToCloud(copy, { force: true });
+  showToast('คัดลอกและซิงก์ชุดข้อสอบอัตโนมัติเรียบร้อยแล้ว');
 }
 
 function deleteQuizById(quizId) {
@@ -2015,7 +2025,10 @@ function renderBuilderQuestions() {
                     onchange="updateBuilderQuestion(${idx}, 'correctAnswer', '${letter}')" title="ตั้งเป็นข้อที่ถูกต้อง" />
                   <span style="font-weight:700;font-size:0.88rem;width:20px;">${letter}.</span>
                   <input type="text" class="form-input" style="padding:6px 8px;font-size:0.9rem;border:none;background:transparent;"
+                    placeholder="พิมพ์ตัวเลือก ${letter}..."
                     value="${escapeHtml(stripChoicePrefix(opt))}"
+                    onfocus="clearDefaultBuilderOptionOnFocus(${idx}, ${oIdx}, this)"
+                    onclick="clearDefaultBuilderOptionOnFocus(${idx}, ${oIdx}, this)"
                     oninput="updateBuilderOption(${idx}, ${oIdx}, this.value)" />
                   <label class="mc-choice-img-btn" title="เพิ่ม/เปลี่ยนรูปภาพในตัวเลือก ${letter}">
                     📷${rawOptImg ? '' : ' รูป'}
@@ -2237,8 +2250,16 @@ function updateBuilderQuestion(idx, field, val) {
 
 function updateBuilderOption(qIdx, optIdx, val) {
   if (!builderQuestions[qIdx]) return;
-  const letter = String.fromCharCode(65 + optIdx);
+  const letter = getChoiceLetter(optIdx);
   builderQuestions[qIdx].options[optIdx] = `${letter}. ${val}`;
+}
+
+function clearDefaultBuilderOptionOnFocus(qIdx, optIdx, inputEl) {
+  if (!inputEl) return;
+  if (isDefaultPlaceholderOptionText(inputEl.value)) {
+    inputEl.value = '';
+    updateBuilderOption(qIdx, optIdx, '');
+  }
 }
 
 function removeBuilderOption(qIdx, optIdx) {
@@ -2283,9 +2304,14 @@ async function handleBuilderOptionImageUpload(qIdx, optIdx, event) {
   const letter = getChoiceLetter(optIdx);
 
   try {
-    const { dataUrl, mimeType } = await compressImageFileToDataUrl(file, 650, 0.82);
+    const { dataUrl, mimeType } = await compressImageFileToDataUrl(file, 520, 0.80);
     if (!Array.isArray(q.optionImages)) q.optionImages = [];
     q.optionImages[optIdx] = dataUrl;
+    // หากข้อความในตัวเลือกยังเป็นคำเริ่มต้น "ตัวเลือก 1" / "ตัวเลือกที่ 1" ให้ล้างออกอัตโนมัติเมื่อแนบรูปคำตอบ
+    if (Array.isArray(q.options) && isDefaultPlaceholderOptionText(q.options[optIdx])) {
+      q.options[optIdx] = `${letter}. `;
+    }
+    q._uploadingOptionCount = (q._uploadingOptionCount || 0) + (appSettings.gasWebAppUrl ? 1 : 0);
     renderBuilderQuestions();
 
     if (appSettings.gasWebAppUrl) {
@@ -2299,19 +2325,25 @@ async function handleBuilderOptionImageUpload(qIdx, optIdx, event) {
         base64Data: dataUrl,
         rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
       });
+      if (builderQuestions[qIdx]) {
+        builderQuestions[qIdx]._uploadingOptionCount = Math.max(0, (builderQuestions[qIdx]._uploadingOptionCount || 1) - 1);
+      }
       if (res && res.status === 'ok' && res.imageUrl && builderQuestions[qIdx]) {
         if (!Array.isArray(builderQuestions[qIdx].optionImages)) builderQuestions[qIdx].optionImages = [];
         builderQuestions[qIdx].optionImages[optIdx] = res.imageUrl;
         localImageDataUrlCache[res.imageUrl] = dataUrl;
         if (res.fileId) localImageDataUrlCache[res.fileId] = dataUrl;
         renderBuilderQuestions();
-        showToast(`☁️ อัปโหลดรูปตัวเลือก ${letter} สำเร็จ!`);
+        showToast(`☁️ อัปโหลดรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} สำเร็จ!`);
       }
     } else {
       showToast(`🖼️ แนบรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} เรียบร้อยแล้ว`);
     }
   } catch (err) {
     console.error(err);
+    if (builderQuestions[qIdx]) {
+      builderQuestions[qIdx]._uploadingOptionCount = Math.max(0, (builderQuestions[qIdx]._uploadingOptionCount || 1) - 1);
+    }
     showToast('ไม่สามารถอ่านไฟล์รูปภาพตัวเลือกได้: ' + err.message);
   }
 }
@@ -2345,8 +2377,241 @@ function removeBuilderQuestion(idx) {
   renderBuilderQuestions();
 }
 
+const SEED_DEMO_QUIZ_IDS = new Set(['QUIZ_HANA_ORIENT_25', 'QUIZ_THAI_ELEC_02']);
+const inFlightQuizSyncPromises = {};
+let autoSyncBatchRunning = false;
+
+function canCurrentTrainerAutoSyncQuiz(quiz) {
+  if (!quiz || !currentTrainer || !(currentTrainer.username || currentTrainer.employeeId)) return false;
+  if (isCurrentUserAdmin()) return true;
+  return sameTrainerId(quiz.createdBy, getCurrentTrainerUsername());
+}
+
+function inspectQuizSyncHealth(quiz) {
+  const qs = Array.isArray(quiz?.questions) ? quiz.questions : [];
+  let imageCount = 0;
+  let optionImageCount = 0;
+  let pendingBase64Count = 0;
+  qs.forEach(q => {
+    if (!q) return;
+    if (typeof q.imageUrl === 'string' && q.imageUrl.trim()) {
+      imageCount++;
+      if (q.imageUrl.startsWith('data:image/')) pendingBase64Count++;
+    }
+    if (Array.isArray(q.optionImages)) {
+      q.optionImages.forEach(oImg => {
+        if (typeof oImg === 'string' && oImg.trim()) {
+          optionImageCount++;
+          if (oImg.startsWith('data:image/')) pendingBase64Count++;
+        }
+      });
+    }
+  });
+  const rawTitle = String(quiz?.title || '').trim();
+  const hasLegacyPrefix = /^(?:Exam|Quiz)[\s_-]+/i.test(rawTitle);
+  const updatedMs = Date.parse(quiz?.updatedAt || quiz?.createdAt || '') || 0;
+  return {
+    questionCount: qs.length,
+    imageCount,
+    optionImageCount,
+    totalMediaCount: imageCount + optionImageCount,
+    pendingBase64Count,
+    hasLegacyPrefix,
+    updatedMs
+  };
+}
+
+function computeQuizSyncFingerprint(quiz) {
+  if (!quiz) return '';
+  const cleanTitle = String(quiz.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim();
+  const qs = Array.isArray(quiz.questions) ? quiz.questions : [];
+  const qSig = qs.map(q => {
+    if (!q) return '';
+    const imgSig = (typeof q.imageUrl === 'string' && !q.imageUrl.startsWith('data:image/')) ? q.imageUrl : (q.imageUrl ? 'BASE64' : '');
+    const optImgSig = Array.isArray(q.optionImages)
+      ? q.optionImages.map(u => (typeof u === 'string' && !u.startsWith('data:image/')) ? u : (u ? 'BASE64' : '')).join('~')
+      : '';
+    const optSig = Array.isArray(q.options) ? q.options.join('|') : '';
+    const ansSig = Array.isArray(q.correctAnswer) ? q.correctAnswer.join(',') : String(q.correctAnswer ?? '');
+    return `${q.type}:${String(q.text || '').length}:${optSig}:${ansSig}:${imgSig}:${optImgSig}`;
+  }).join(';;');
+  return `${quiz.id}::${cleanTitle}::${quiz.subject || ''}::${quiz.passPercent ?? 80}::${quiz.createdBy || ''}::${qs.length}::${qSig}`;
+}
+
+async function ensureQuizSyncedToCloud(quiz, opts = {}) {
+  const { onProgress = null, force = false } = opts;
+  if (!quiz || !quiz.id) return null;
+
+  // ตัดคำนำหน้า Quiz_ / Exam_ ออกจากชื่อข้อสอบอัตโนมัติสำหรับผู้สอนทุกคน
+  const rawTitle = String(quiz.title || '').trim();
+  const cleanTitle = rawTitle.replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || rawTitle;
+  if (cleanTitle && cleanTitle !== quiz.title) {
+    quiz.title = cleanTitle;
+    if (appState.activeSession && appState.activeSession.quizId === quiz.id) {
+      appState.activeSession.quizTitle = cleanTitle;
+    }
+  }
+
+  if (!appSettings.gasWebAppUrl) return { status: 'local_only' };
+
+  const health = inspectQuizSyncHealth(quiz);
+  const currentFp = computeQuizSyncFingerprint(quiz);
+  if (!force && health.pendingBase64Count === 0 && !health.hasLegacyPrefix && quiz._cloudSyncedFingerprint === currentFp) {
+    return { status: 'already_synced' };
+  }
+
+  if (inFlightQuizSyncPromises[quiz.id]) {
+    return await inFlightQuizSyncPromises[quiz.id];
+  }
+
+  inFlightQuizSyncPromises[quiz.id] = (async () => {
+    try {
+      const upStats = await uploadAllPendingQuizImagesToDrive(quiz, onProgress);
+      const syncRes = await syncQuizToGoogleSheet(quiz);
+      if (syncRes) {
+        if (syncRes.uploadedImages) {
+          Object.entries(syncRes.uploadedImages).forEach(([qIdxStr, info]) => {
+            const qi = Number(qIdxStr);
+            if (quiz.questions[qi] && info && info.imageUrl) {
+              if (quiz.questions[qi].imageUrl?.startsWith('data:')) {
+                localImageDataUrlCache[info.imageUrl] = quiz.questions[qi].imageUrl;
+              }
+              quiz.questions[qi].imageUrl = info.imageUrl;
+              quiz.questions[qi].imageDriveFileId = info.fileId;
+              quiz.questions[qi].imageFolderUrl = info.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
+            }
+          });
+        }
+        if (syncRes.uploadedOptionImages) {
+          Object.entries(syncRes.uploadedOptionImages).forEach(([qIdxStr, optMap]) => {
+            const qi = Number(qIdxStr);
+            if (quiz.questions[qi] && optMap && typeof optMap === 'object') {
+              if (!Array.isArray(quiz.questions[qi].optionImages)) quiz.questions[qi].optionImages = [];
+              Object.entries(optMap).forEach(([oiStr, info]) => {
+                const oi = Number(oiStr);
+                if (info && info.imageUrl) {
+                  if (quiz.questions[qi].optionImages[oi]?.startsWith('data:')) {
+                    localImageDataUrlCache[info.imageUrl] = quiz.questions[qi].optionImages[oi];
+                  }
+                  quiz.questions[qi].optionImages[oi] = info.imageUrl;
+                }
+              });
+            }
+          });
+        }
+        if (syncRes.status === 'ok' && inspectQuizSyncHealth(quiz).pendingBase64Count === 0) {
+          quiz._cloudSyncedFingerprint = computeQuizSyncFingerprint(quiz);
+        }
+      }
+      saveAppState(false);
+      renderQuizLibrary();
+      return { status: syncRes?.status || 'error', syncRes, upStats };
+    } finally {
+      delete inFlightQuizSyncPromises[quiz.id];
+    }
+  })();
+
+  return await inFlightQuizSyncPromises[quiz.id];
+}
+
+async function autoSyncPendingQuizzesInBackground(quizzesToSync) {
+  if (!appSettings.gasWebAppUrl || autoSyncBatchRunning) return;
+  const seen = new Set();
+  const list = (quizzesToSync || []).filter(q => {
+    if (!q || !q.id || seen.has(q.id)) return false;
+    if (!canCurrentTrainerAutoSyncQuiz(q)) return false;
+    seen.add(q.id);
+    return true;
+  });
+  if (list.length === 0) return;
+
+  autoSyncBatchRunning = true;
+  try {
+    showToast(`☁️ ระบบกำลังซิงก์ชุดข้อสอบและรูปภาพ (${list.length} ชุด) ขึ้น Google Drive & Sheets อัตโนมัติ...`);
+    let okCount = 0;
+    for (const q of list) {
+      const res = await ensureQuizSyncedToCloud(q, { force: true });
+      if (res && (res.status === 'ok' || res.status === 'already_synced')) {
+        okCount++;
+      }
+    }
+    if (okCount > 0) {
+      showToast(`✅ ซิงก์ชุดข้อสอบและรูปภาพขึ้น Google Drive & Sheets อัตโนมัติเรียบร้อยแล้ว (${okCount} ชุด)!`);
+    }
+  } finally {
+    autoSyncBatchRunning = false;
+  }
+}
+
+async function uploadAllPendingQuizImagesToDrive(quizObj, onProgress = null) {
+  if (!appSettings.gasWebAppUrl || !quizObj || !Array.isArray(quizObj.questions)) {
+    return { uploaded: 0, failed: 0 };
+  }
+  const tasks = [];
+  quizObj.questions.forEach((qItem, qi) => {
+    if (!qItem) return;
+    if (typeof qItem.imageUrl === 'string' && qItem.imageUrl.startsWith('data:image/')) {
+      tasks.push({ kind: 'question', qItem, qi, dataUrl: qItem.imageUrl });
+    }
+    if (Array.isArray(qItem.optionImages)) {
+      qItem.optionImages.forEach((oImg, oi) => {
+        if (typeof oImg === 'string' && oImg.startsWith('data:image/')) {
+          tasks.push({ kind: 'option', qItem, qi, oi, dataUrl: oImg });
+        }
+      });
+    }
+  });
+
+  if (tasks.length === 0) return { uploaded: 0, failed: 0 };
+
+  let uploaded = 0;
+  let failed = 0;
+  const BATCH_SIZE = 4;
+
+  for (let i = 0; i < tasks.length; i += BATCH_SIZE) {
+    const batch = tasks.slice(i, i + BATCH_SIZE);
+    await Promise.all(batch.map(async (t) => {
+      const mimeMatch = t.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+      const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+      const isOpt = t.kind === 'option';
+      const letter = isOpt ? getChoiceLetter(t.oi) : '';
+      const qNumLabel = isOpt ? `${t.qi + 1}_Opt${letter}` : (t.qi + 1);
+      const fName = isOpt ? `Q${t.qi + 1}_Opt${letter}_image.jpg` : `Q${t.qi + 1}_image.jpg`;
+
+      const upRes = await callGoogleScript({
+        action: 'uploadQuestionImage',
+        quizTitle: quizObj.title,
+        questionNum: qNumLabel,
+        fileName: fName,
+        mimeType: mimeType,
+        base64Data: t.dataUrl,
+        rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+      });
+
+      if (upRes && upRes.status === 'ok' && upRes.imageUrl) {
+        localImageDataUrlCache[upRes.imageUrl] = t.dataUrl;
+        if (upRes.fileId) localImageDataUrlCache[upRes.fileId] = t.dataUrl;
+        if (isOpt) {
+          t.qItem.optionImages[t.oi] = upRes.imageUrl;
+        } else {
+          t.qItem.imageUrl = upRes.imageUrl;
+          t.qItem.imageDriveFileId = upRes.fileId || '';
+          t.qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
+        }
+        uploaded++;
+      } else {
+        failed++;
+      }
+      if (onProgress) onProgress(uploaded + failed, tasks.length);
+    }));
+  }
+
+  return { uploaded, failed };
+}
+
 async function saveBuilderQuiz() {
-  const title = document.getElementById('builderQuizTitle').value.trim() || 'ชุดข้อสอบใหม่ (' + new Date().toLocaleDateString('th-TH') + ')';
+  const rawTitle = document.getElementById('builderQuizTitle').value.trim() || 'ชุดข้อสอบใหม่ (' + new Date().toLocaleDateString('th-TH') + ')';
+  const title = rawTitle.replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || rawTitle;
   const subject = document.getElementById('builderQuizSubject').value.trim() || 'ทั่วไป';
   const rawPass = document.getElementById('builderQuizPassPercent')?.value;
   const passPercent = (rawPass !== '' && rawPass !== undefined && !isNaN(Number(rawPass)))
@@ -2357,140 +2622,95 @@ async function saveBuilderQuiz() {
     return showToast('กรุณาเพิ่มคำถามอย่างน้อย 1 ข้อก่อนบันทึก');
   }
 
-  // รอให้รูปภาพที่กำลังอัปโหลดขึ้น Google Drive เสร็จก่อน (สูงสุด 10 วินาที) เพื่อไม่ให้รูปหลุดเมื่อกดบันทึกทันที
-  if (builderQuestions.some(q => q._uploadingDrive)) {
-    showToast('⏳ กำลังรอการอัปโหลดรูปภาพขึ้น Google Drive ให้เสร็จสมบูรณ์...');
-    const waitStart = Date.now();
-    while (builderQuestions.some(q => q._uploadingDrive) && (Date.now() - waitStart) < 10000) {
-      await new Promise(r => setTimeout(r, 300));
-    }
+  const saveBtn = document.querySelector('#createQuizModal .modal-footer .btn-primary-blue');
+  const origBtnHtml = saveBtn ? saveBtn.innerHTML : '';
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '⏳ กำลังเตรียมบันทึกข้อสอบและรูปภาพ...';
   }
 
-  // ล้างสถานะชั่วคราวก่อนบันทึก
-  const cleanQuestions = builderQuestions.map(q => {
-    const copy = Object.assign({}, q);
-    delete copy._uploadingDrive;
-    return copy;
-  });
-
-  const now = new Date().toISOString();
-  const ownerUsername = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
-  let savedQuiz = null;
-
-  if (builderEditingQuizId) {
-    const idx = appState.quizzes.findIndex(q => q.id === builderEditingQuizId);
-    if (idx !== -1) {
-      appState.quizzes[idx].title = title;
-      appState.quizzes[idx].subject = subject;
-      appState.quizzes[idx].passPercent = passPercent;
-      appState.quizzes[idx].questions = cleanQuestions;
-      if (!appState.quizzes[idx].createdBy) {
-        appState.quizzes[idx].createdBy = ownerUsername;
-      }
-      appState.quizzes[idx].updatedAt = now;
-      savedQuiz = appState.quizzes[idx];
-    }
-  }
-
-  if (!savedQuiz) {
-    savedQuiz = {
-      id: 'QUIZ_' + Date.now(),
-      title: title,
-      subject: subject,
-      passPercent: passPercent,
-      createdBy: ownerUsername,
-      shareCode: 'HANA-' + Math.floor(100000 + Math.random() * 900000),
-      createdAt: now,
-      updatedAt: now,
-      questions: cleanQuestions
-    };
-    appState.quizzes.unshift(savedQuiz);
-  }
-
-  // หากมี activeSession ที่กำลังเปิดข้อสอบชุดนี้อยู่ ให้อัปเดตชื่อตามไปด้วย
-  if (appState.activeSession && appState.activeSession.quizId === savedQuiz.id) {
-    appState.activeSession.quizTitle = savedQuiz.title;
-  }
-
-  saveAppState();
-  renderQuizLibrary();
-  closeModal('createQuizModal');
-  showToast(`💾 กำลังบันทึกชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) ลง Google Sheets...`);
-
-  // หากมีรูปที่ยังเป็น Base64 (data:image/) ให้อัปโหลดขึ้น Google Drive ทีละรูปก่อนซิงค์ลง Sheet เพื่อไม่ให้เกินลิมิตขนาดเซลล์และให้มือถือโหลดรูปได้ 100%
-  if (appSettings.gasWebAppUrl) {
-    let failedImgCount = 0;
-    for (let qi = 0; qi < savedQuiz.questions.length; qi++) {
-      const qItem = savedQuiz.questions[qi];
-      if (qItem && typeof qItem.imageUrl === 'string' && qItem.imageUrl.startsWith('data:image/')) {
-        const mimeMatch = qItem.imageUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
-        const upRes = await callGoogleScript({
-          action: 'uploadQuestionImage',
-          quizTitle: savedQuiz.title,
-          questionNum: qi + 1,
-          fileName: `Q${qi + 1}_image.jpg`,
-          mimeType: mimeMatch ? mimeMatch[1] : 'image/jpeg',
-          base64Data: qItem.imageUrl,
-          rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
-        });
-        if (upRes && upRes.status === 'ok' && upRes.imageUrl) {
-          localImageDataUrlCache[upRes.imageUrl] = qItem.imageUrl;
-          if (upRes.fileId) localImageDataUrlCache[upRes.fileId] = qItem.imageUrl;
-          qItem.imageUrl = upRes.imageUrl;
-          qItem.imageDriveFileId = upRes.fileId || '';
-          qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
-        } else {
-          failedImgCount++;
-        }
-      }
-      // อัปโหลดรูปภาพในตัวเลือกคำตอบ (optionImages) ขึ้น Google Drive หากยังเป็น Base64
-      if (qItem && Array.isArray(qItem.optionImages)) {
-        for (let oi = 0; oi < qItem.optionImages.length; oi++) {
-          const oImg = qItem.optionImages[oi];
-          if (oImg && typeof oImg === 'string' && oImg.startsWith('data:image/')) {
-            const letter = getChoiceLetter(oi);
-            const upOpt = await callGoogleScript({
-              action: 'uploadQuestionImage',
-              quizTitle: savedQuiz.title,
-              questionNum: `${qi + 1}_Opt${letter}`,
-              fileName: `Q${qi + 1}_Opt${letter}_image.jpg`,
-              mimeType: 'image/jpeg',
-              base64Data: oImg,
-              rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
-            });
-            if (upOpt && upOpt.status === 'ok' && upOpt.imageUrl) {
-              localImageDataUrlCache[upOpt.imageUrl] = oImg;
-              if (upOpt.fileId) localImageDataUrlCache[upOpt.fileId] = oImg;
-              qItem.optionImages[oi] = upOpt.imageUrl;
-            }
-          }
-        }
+  try {
+    // รอให้รูปภาพที่กำลังอัปโหลดขึ้น Google Drive เสร็จก่อน (สูงสุด 15 วินาที) เพื่อไม่ให้รูปหลุดเมื่อกดบันทึกทันที
+    if (builderQuestions.some(q => q._uploadingDrive || (q._uploadingOptionCount || 0) > 0)) {
+      showToast('⏳ กำลังรอการอัปโหลดรูปภาพขึ้น Google Drive ให้เสร็จสมบูรณ์...');
+      const waitStart = Date.now();
+      while (builderQuestions.some(q => q._uploadingDrive || (q._uploadingOptionCount || 0) > 0) && (Date.now() - waitStart) < 15000) {
+        await new Promise(r => setTimeout(r, 300));
       }
     }
-    saveAppState(false);
-    if (failedImgCount > 0) {
-      showToast(`⚠️ มีรูปภาพ ${failedImgCount} ข้อที่ยังอัปโหลดขึ้น Google Drive ไม่สำเร็จ กรุณาตรวจสอบการ Deploy Code.gs ใน Apps Script`);
-    }
-  }
 
-  const syncRes = await syncQuizToGoogleSheet(savedQuiz);
-  if (syncRes && syncRes.uploadedImages) {
-    let changed = false;
-    Object.entries(syncRes.uploadedImages).forEach(([qIdxStr, info]) => {
-      const qi = Number(qIdxStr);
-      if (savedQuiz.questions[qi] && info && info.imageUrl) {
-        if (savedQuiz.questions[qi].imageUrl?.startsWith('data:')) {
-          localImageDataUrlCache[info.imageUrl] = savedQuiz.questions[qi].imageUrl;
-        }
-        savedQuiz.questions[qi].imageUrl = info.imageUrl;
-        savedQuiz.questions[qi].imageDriveFileId = info.fileId;
-        savedQuiz.questions[qi].imageFolderUrl = info.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
-        changed = true;
-      }
+    // ล้างสถานะชั่วคราวก่อนบันทึก
+    const cleanQuestions = builderQuestions.map(q => {
+      const copy = Object.assign({}, q);
+      delete copy._uploadingDrive;
+      delete copy._uploadingOptionCount;
+      return copy;
     });
-    if (changed) saveAppState(false);
+
+    const now = new Date().toISOString();
+    const ownerUsername = getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME;
+    let savedQuiz = null;
+
+    if (builderEditingQuizId) {
+      const idx = appState.quizzes.findIndex(q => q.id === builderEditingQuizId);
+      if (idx !== -1) {
+        appState.quizzes[idx].title = title;
+        appState.quizzes[idx].subject = subject;
+        appState.quizzes[idx].passPercent = passPercent;
+        appState.quizzes[idx].questions = cleanQuestions;
+        if (!appState.quizzes[idx].createdBy) {
+          appState.quizzes[idx].createdBy = ownerUsername;
+        }
+        appState.quizzes[idx].updatedAt = now;
+        savedQuiz = appState.quizzes[idx];
+      }
+    }
+
+    if (!savedQuiz) {
+      savedQuiz = {
+        id: 'QUIZ_' + Date.now(),
+        title: title,
+        subject: subject,
+        passPercent: passPercent,
+        createdBy: ownerUsername,
+        shareCode: 'HANA-' + Math.floor(100000 + Math.random() * 900000),
+        createdAt: now,
+        updatedAt: now,
+        questions: cleanQuestions
+      };
+      appState.quizzes.unshift(savedQuiz);
+    }
+
+    // หากมี activeSession ที่กำลังเปิดข้อสอบชุดนี้อยู่ ให้อัปเดตชื่อตามไปด้วย
+    if (appState.activeSession && appState.activeSession.quizId === savedQuiz.id) {
+      appState.activeSession.quizTitle = savedQuiz.title;
+    }
+
+    saveAppState();
+    renderQuizLibrary();
+
+    if (appSettings.gasWebAppUrl) {
+      if (saveBtn) saveBtn.textContent = `⏳ กำลังซิงก์ข้อสอบ ${cleanQuestions.length} ข้อ และรูปภาพขึ้นระบบอัตโนมัติ...`;
+      showToast(`💾 กำลังบันทึกและซิงก์ชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) อัตโนมัติ...`);
+      const syncOut = await ensureQuizSyncedToCloud(savedQuiz, {
+        force: true,
+        onProgress: (done, total) => {
+          if (saveBtn) saveBtn.textContent = `⏳ กำลังอัปโหลดรูปภาพ (${done}/${total})...`;
+        }
+      });
+      if (syncOut?.upStats?.failed > 0) {
+        showToast(`⚠️ มีรูปภาพ ${syncOut.upStats.failed} รูปที่ยังอัปโหลดไม่สำเร็จ ระบบจะลองซิงก์ให้อัตโนมัติอีกครั้งเมื่อเปิดหน้าเว็บหรือเปิดห้องสอบ`);
+      }
+    }
+
+    closeModal('createQuizModal');
+    showToast(`✅ บันทึกชุดข้อสอบ "${title}" (ครบ ${cleanQuestions.length} ข้อ) เรียบร้อยแล้ว!`);
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = origBtnHtml || '💾 บันทึกชุดข้อสอบ (Save & Sync Google Sheet)';
+    }
   }
-  showToast(`✅ บันทึกชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) เรียบร้อยแล้ว!`);
 }
 
 // ================= WORD (.docx), PDF (.pdf), EXCEL (.xlsx) PARSER =================
@@ -2503,7 +2723,10 @@ async function handleDocumentUpload(event, sourceMode) {
   showToast(`กำลังสกัดข้อสอบจากไฟล์ ${file.name}...`);
 
   if (!document.getElementById('builderQuizTitle').value) {
-    document.getElementById('builderQuizTitle').value = file.name.replace(/\.[^/.]+$/, '');
+    document.getElementById('builderQuizTitle').value = file.name
+      .replace(/\.[^/.]+$/, '')
+      .replace(/^(?:Exam|Quiz)[\s_-]+/i, '')
+      .trim();
   }
 
   const ext = file.name.split('.').pop().toLowerCase();
@@ -2960,6 +3183,11 @@ function openLaunchQuizModal(activityType = 'quiz', preselectedQuizId = null) {
   }
 
   selectDeliveryMethod(activityType === 'team' ? 'team_challenge' : 'instant_feedback');
+  // ตั้งค่าเริ่มต้นให้คละข้อสอบและคละตัวเลือกคำตอบเสมอ ป้องกันพนักงานที่นั่งติดกันถามกัน
+  const shufQEl = document.getElementById('launchSettingShuffle');
+  const shufAEl = document.getElementById('launchSettingShuffleAnswers');
+  if (shufQEl) shufQEl.checked = true;
+  if (shufAEl) shufAEl.checked = true;
 
   document.getElementById('launchModalTitle').textContent =
     activityType === 'team' ? '🚀 Team Challenge Settings' : '📝 Launch Exam / Quiz Settings';
@@ -3029,8 +3257,8 @@ function readLaunchModalSettings() {
   return {
     deliveryMethod: deliveryMethod,
     requireNames: document.getElementById('launchSettingRequireNames')?.checked ?? true,
-    shuffle: document.getElementById('launchSettingShuffle')?.checked ?? false,
-    shuffleAnswers: document.getElementById('launchSettingShuffleAnswers')?.checked ?? false,
+    shuffle: document.getElementById('launchSettingShuffle')?.checked ?? true,
+    shuffleAnswers: document.getElementById('launchSettingShuffleAnswers')?.checked ?? true,
     instantFeedback: document.getElementById('launchSettingInstantFeedback')?.checked ?? true,
     showFinalScore: document.getElementById('launchSettingShowFinalScore')?.checked ?? true,
     oneAttempt: document.getElementById('launchSettingOneAttempt')?.checked ?? false,
@@ -3072,8 +3300,8 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
   const settings = customSettings || {
     deliveryMethod: activityType === 'team' ? 'team_challenge' : 'instant_feedback',
     requireNames: true,
-    shuffle: false,
-    shuffleAnswers: false,
+    shuffle: true,
+    shuffleAnswers: true,
     instantFeedback: true,
     showFinalScore: true,
     oneAttempt: false,
@@ -3108,7 +3336,14 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
   renderQuizLibrary();
 
   if (appSettings.gasWebAppUrl) {
-    await syncQuizToGoogleSheet(quiz);
+    const preHealth = inspectQuizSyncHealth(quiz);
+    const needsSyncBeforeLaunch = preHealth.pendingBase64Count > 0 || preHealth.hasLegacyPrefix || quiz._cloudSyncedFingerprint !== computeQuizSyncFingerprint(quiz);
+    if (needsSyncBeforeLaunch) {
+      showToast(`⏳ กำลังซิงก์ข้อสอบ "${quiz.title}" (${preHealth.questionCount} ข้อ) และรูปภาพขึ้นระบบอัตโนมัติก่อนเปิดห้องสอบ...`);
+    }
+    await ensureQuizSyncedToCloud(quiz);
+    newSession.quizTitle = quiz.title;
+    saveAppState(false);
     await callGoogleScript({ action: 'startSession', session: newSession });
   }
 
@@ -3847,12 +4082,24 @@ async function syncStudentRoomSessionFromCloud(roomCode) {
   if (data && data.status === 'ok' && data.quiz) {
     const existingIdx = appState.quizzes.findIndex(q => q.id === data.quiz.id);
     if (existingIdx !== -1) {
-      const localQs = appState.quizzes[existingIdx].questions || [];
-      (data.quiz.questions || []).forEach((rq, qi) => {
-        if (!rq.imageUrl && localQs[qi]?.imageUrl) {
-          rq.imageUrl = localQs[qi].imageUrl;
-        }
-      });
+      const localQ = appState.quizzes[existingIdx];
+      const localQs = localQ.questions || [];
+      const remoteQs = data.quiz.questions || [];
+      // ป้องกันการเขียนทับหากชุดข้อสอบในเครื่อง/ลิงก์เชิญมีจำนวนข้อมากกว่าชุดเก่าบนคลาวด์
+      if (localQs.length > remoteQs.length) {
+        data.quiz.questions = localQs;
+      } else {
+        remoteQs.forEach((rq, qi) => {
+          if (!rq.imageUrl && localQs[qi]?.imageUrl) {
+            rq.imageUrl = localQs[qi].imageUrl;
+          }
+          const hasRemoteOptImgs = Array.isArray(rq.optionImages) && rq.optionImages.some(Boolean);
+          const hasLocalOptImgs = Array.isArray(localQs[qi]?.optionImages) && localQs[qi].optionImages.some(Boolean);
+          if (!hasRemoteOptImgs && hasLocalOptImgs) {
+            rq.optionImages = localQs[qi].optionImages;
+          }
+        });
+      }
       appState.quizzes[existingIdx] = data.quiz;
     } else {
       appState.quizzes.unshift(data.quiz);
@@ -4588,6 +4835,7 @@ function renderStudentCurrentQuestion() {
       const displayLetter = getChoiceLetter(visualIdx);
       const cleanOpt = stripChoicePrefix(opt);
       const optImgRaw = optImgs[origOptIdx] || '';
+      const showOptText = cleanOpt && !(optImgRaw && isDefaultPlaceholderOptionText(cleanOpt));
       const optImgHtml = optImgRaw
         ? `<img src="${escapeHtml(getDisplayImageUrl(optImgRaw))}" data-orig-url="${escapeHtml(optImgRaw)}" referrerpolicy="no-referrer" loading="eager" onerror="handleQuestionImageError(this)" class="stu-option-image" />`
         : '';
@@ -4596,7 +4844,7 @@ function renderStudentCurrentQuestion() {
         <button type="button" class="student-option-btn ${selectedClass}" data-optval="${origLetter}" onclick="studentSelectOption('${origLetter}')">
           <span class="option-letter-badge">${displayLetter}</span>
           ${optImgHtml}
-          ${cleanOpt ? `<span>${escapeHtml(cleanOpt)}</span>` : ''}
+          ${showOptText ? `<span>${escapeHtml(cleanOpt)}</span>` : ''}
         </button>
       `;
     }).join('');
@@ -4715,7 +4963,16 @@ function studentSubmitCurrentAnswer() {
   syncStudentResponseToGoogleSheet(resp, quiz);
 
   if (cfg.instantFeedback && method !== 'open_navigation') {
-    showToast(isCorrect ? '✅ คำตอบถูกต้อง!' : `❌ คำตอบยังไม่ถูก (เฉลย: ${q.correctAnswer})`);
+    let shownAnswer = q.correctAnswer;
+    if (!isCorrect && q.type === 'MC') {
+      const order = currentStudent.optionOrderMap?.[origQIdx];
+      const origChar = String(q.correctAnswer || 'A').toUpperCase().charCodeAt(0) - 65;
+      if (Array.isArray(order) && origChar >= 0) {
+        const visPos = order.indexOf(origChar);
+        if (visPos !== -1) shownAnswer = getChoiceLetter(visPos);
+      }
+    }
+    showToast(isCorrect ? '✅ คำตอบถูกต้อง!' : `❌ คำตอบยังไม่ถูก (เฉลยบนหน้าจอนี้: ${shownAnswer})`);
   }
 
   if (method === 'teacher_paced') {
@@ -4889,25 +5146,78 @@ async function pullAllDataFromGoogleSheets(notify = false) {
   const data = await callGoogleScript({ action: 'getAllData' });
   if (data && data.status === 'ok') {
     const clearedSet = new Set(appState.clearedSessionIds || []);
+    const remoteQuizIds = new Set();
+    const quizzesNeedingAutoPush = [];
+
     if (Array.isArray(data.quizzes) && data.quizzes.length > 0) {
       data.quizzes.forEach(remoteQ => {
         if (!remoteQ || !remoteQ.id) return;
+        remoteQuizIds.add(remoteQ.id);
+
+        const rawRemoteTitle = String(remoteQ.title || '').trim();
+        const remoteHadLegacyPrefix = /^(?:Exam|Quiz)[\s_-]+/i.test(rawRemoteTitle);
+        if (remoteHadLegacyPrefix) {
+          remoteQ.title = rawRemoteTitle.replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || rawRemoteTitle;
+        }
+
         const idx = appState.quizzes.findIndex(localQ => localQ.id === remoteQ.id);
         if (idx !== -1) {
-          // รักษา local imageUrl และ createdBy ไว้หากฝั่ง remote ยังไม่มีค่า
-          const localQs = appState.quizzes[idx].questions || [];
-          (remoteQ.questions || []).forEach((rq, qi) => {
-            if (!rq.imageUrl && localQs[qi]?.imageUrl) rq.imageUrl = localQs[qi].imageUrl;
-          });
-          if (!remoteQ.createdBy && appState.quizzes[idx].createdBy) {
-            remoteQ.createdBy = appState.quizzes[idx].createdBy;
+          const localQuiz = appState.quizzes[idx];
+          const localHealth = inspectQuizSyncHealth(localQuiz);
+          const remoteHealth = inspectQuizSyncHealth(remoteQ);
+
+          const hasMoreLocalQuestions = localHealth.questionCount > remoteHealth.questionCount;
+          const hasMoreLocalMedia = localHealth.totalMediaCount > remoteHealth.totalMediaCount;
+          const hasPendingLocalBase64 = localHealth.pendingBase64Count > 0;
+          const isLocalNewerTimestamp = localHealth.updatedMs > 0 && remoteHealth.updatedMs > 0 && (localHealth.updatedMs > remoteHealth.updatedMs + 1500);
+
+          if (hasMoreLocalQuestions || hasMoreLocalMedia || hasPendingLocalBase64 || isLocalNewerTimestamp) {
+            // เครื่องของผู้สอนมีจำนวนข้อมากกว่า / มีรูปตัวเลือกที่ยังไม่ได้ซิงก์ / แก้ไขใหม่กว่า -> รักษาข้อมูลผู้สอนไว้และคิวซิงก์ขึ้น Google Drive & Sheets อัตโนมัติทันที!
+            if (!localQuiz.createdBy && remoteQ.createdBy) {
+              localQuiz.createdBy = remoteQ.createdBy;
+            }
+            const cleanLocalTitle = String(localQuiz.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim();
+            if (cleanLocalTitle) localQuiz.title = cleanLocalTitle;
+            quizzesNeedingAutoPush.push(localQuiz);
+          } else {
+            const localQs = localQuiz.questions || [];
+            const remoteQs = remoteQ.questions || [];
+            remoteQs.forEach((rq, qi) => {
+              if (!rq.imageUrl && localQs[qi]?.imageUrl) rq.imageUrl = localQs[qi].imageUrl;
+              const hasRemoteOpt = Array.isArray(rq.optionImages) && rq.optionImages.some(Boolean);
+              const hasLocalOpt = Array.isArray(localQs[qi]?.optionImages) && localQs[qi].optionImages.some(Boolean);
+              if (!hasRemoteOpt && hasLocalOpt) rq.optionImages = localQs[qi].optionImages;
+            });
+            if (!remoteQ.createdBy && localQuiz.createdBy) {
+              remoteQ.createdBy = localQuiz.createdBy;
+            }
+            if (inspectQuizSyncHealth(remoteQ).pendingBase64Count === 0 && !remoteHadLegacyPrefix) {
+              remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
+            } else {
+              quizzesNeedingAutoPush.push(remoteQ);
+            }
+            appState.quizzes[idx] = remoteQ;
           }
-          appState.quizzes[idx] = remoteQ;
         } else {
+          if (inspectQuizSyncHealth(remoteQ).pendingBase64Count === 0 && !remoteHadLegacyPrefix) {
+            remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
+          } else {
+            quizzesNeedingAutoPush.push(remoteQ);
+          }
           appState.quizzes.push(remoteQ);
         }
       });
     }
+
+    // ตรวจสอบชุดข้อสอบที่ผู้สอนสร้างไว้ในเครื่องแต่ยังไม่มีใน Google Sheets (ซิงก์ขึ้นให้อัตโนมัติโดยไม่ต้องกดแก้ไข-บันทึกเอง)
+    (appState.quizzes || []).forEach(localQ => {
+      if (!localQ || !localQ.id || remoteQuizIds.has(localQ.id)) return;
+      const h = inspectQuizSyncHealth(localQ);
+      const isUntouchedSeedDemo = SEED_DEMO_QUIZ_IDS.has(localQ.id) && h.totalMediaCount === 0;
+      if (!isUntouchedSeedDemo) {
+        quizzesNeedingAutoPush.push(localQ);
+      }
+    });
     if (Array.isArray(data.rooms) && data.rooms.length > 0) {
       data.rooms.forEach(remoteRm => {
         if (!remoteRm || !remoteRm.code) return;
@@ -4968,6 +5278,11 @@ async function pullAllDataFromGoogleSheets(notify = false) {
     renderLiveResultsTable();
     renderReportsList();
     if (notify) showToast('✅ ดึงข้อมูลชุดข้อสอบและห้องสอบล่าสุดจาก Google Sheets เรียบร้อยแล้ว!');
+
+    // ซิงก์ชุดข้อสอบที่ยังค้างหรือมีจำนวนข้อ/รูปภาพมากกว่าฝั่ง Cloud ขึ้น Google Drive & Sheets อัตโนมัติสำหรับผู้สอนทุกคน!
+    if (quizzesNeedingAutoPush.length > 0) {
+      autoSyncPendingQuizzesInBackground(quizzesNeedingAutoPush);
+    }
   }
 }
 
@@ -4991,8 +5306,10 @@ async function testGoogleSheetConnection() {
 }
 
 async function syncQuizToGoogleSheet(quiz) {
-  if (!appSettings.gasWebAppUrl) return null;
-  return await callGoogleScript({ action: 'saveQuiz', quiz: quiz });
+  if (!appSettings.gasWebAppUrl || !quiz) return null;
+  const cleanPayload = Object.assign({}, quiz);
+  delete cleanPayload._cloudSyncedFingerprint;
+  return await callGoogleScript({ action: 'saveQuiz', quiz: cleanPayload });
 }
 
 async function syncStudentResponseToGoogleSheet(resp, quiz) {
@@ -5006,6 +5323,7 @@ async function syncStudentResponseToGoogleSheet(resp, quiz) {
   await callGoogleScript({
     action: 'submitAnswer',
     payload: Object.assign({}, resp, {
+      quizId: quiz.id,
       quizTitle: quiz.title,
       passPercent: passPercent,
       firstAttemptPercent: resp.firstAttemptPercent !== undefined ? resp.firstAttemptPercent : resp.percent,
@@ -5088,7 +5406,9 @@ async function syncAllToGoogleSheets() {
     await callGoogleScript({ action: 'saveRooms', rooms: appState.rooms });
   }
   for (const quiz of appState.quizzes) {
-    await syncQuizToGoogleSheet(quiz);
+    if (canCurrentTrainerAutoSyncQuiz(quiz)) {
+      await ensureQuizSyncedToCloud(quiz, { force: true });
+    }
   }
   if (appState.activeSession) {
     await callGoogleScript({ action: 'startSession', session: appState.activeSession });
@@ -5790,7 +6110,7 @@ function buildSingleQuestionPdfBlockHtml(q, qIdx, studentAnsObj, imgSrc, options
   ` : '';
 
   return `
-    <div class="pdf-q-block" style="display:flex;align-items:flex-start;gap:14px;padding:12px 0 18px;font-family:'TH K2D July8','Sarabun','Prompt','Inter',sans-serif;">
+    <div class="pdf-q-block" style="display:flex;align-items:flex-start;gap:14px;padding:12px 0 18px;font-family:'Anuphan','Sarabun','Prompt','Inter',sans-serif;">
       <!-- Check / X indicator -->
       <div style="width:26px;flex-shrink:0;padding-top:2px;">
         ${statusIconHtml}
@@ -5840,7 +6160,7 @@ async function renderPaginatedHtmlBlocksToPdfBlob(headerHtml, blockHtmlList) {
     page.style.padding = `${PAD_Y}px ${PAD_X}px`;
     page.style.background = '#ffffff';
     page.style.boxSizing = 'border-box';
-    page.style.fontFamily = "'TH K2D July8', 'Sarabun', 'Prompt', 'Inter', sans-serif";
+    page.style.fontFamily = "'Anuphan', 'Sarabun', 'Prompt', 'Inter', sans-serif";
     page.style.color = '#111827';
     page.style.overflow = 'hidden';
     if (isFirstPage && headerHtml) {
