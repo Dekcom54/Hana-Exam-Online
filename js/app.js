@@ -1103,6 +1103,14 @@ function importExamFromUrlParam(encodedStr) {
 
     const existingIdx = appState.quizzes.findIndex(q => q.id === importedQuiz.id || q.title === importedQuiz.title);
     if (existingIdx !== -1) {
+      const prevLocal = appState.quizzes[existingIdx];
+      const prevQs = prevLocal?.questions || [];
+      importedQuiz.questions.forEach((iq, qi) => {
+        if (!iq.imageUrl && prevQs[qi]?.imageUrl) iq.imageUrl = prevQs[qi].imageUrl;
+        const hasImpOpt = Array.isArray(iq.optionImages) && iq.optionImages.some(Boolean);
+        const hasPrevOpt = Array.isArray(prevQs[qi]?.optionImages) && prevQs[qi].optionImages.some(Boolean);
+        if (!hasImpOpt && hasPrevOpt) iq.optionImages = prevQs[qi].optionImages;
+      });
       appState.quizzes[existingIdx] = importedQuiz;
     } else {
       appState.quizzes.unshift(importedQuiz);
@@ -1326,6 +1334,7 @@ function saveAppSettings() {
   appSettings.sheetDocUrl = document.getElementById('settingSheetDocUrl').value.trim() || 'https://docs.google.com/spreadsheets/u/0/';
   appSettings.gasWebAppUrl = document.getElementById('settingGasWebAppUrl').value.trim();
   appSettings.customGasUrlSaved = true;
+  driveUploadKnownUnavailable = false;
   appSettings.geminiApiKey = document.getElementById('settingGeminiKey').value.trim();
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
   updateDbStatusIndicator();
@@ -2332,17 +2341,21 @@ async function handleBuilderOptionImageUpload(qIdx, optIdx, event) {
   const letter = getChoiceLetter(optIdx);
 
   try {
-    const { dataUrl, mimeType } = await compressImageFileToDataUrl(file, 520, 0.80);
+    let { dataUrl, mimeType } = await compressImageFileToDataUrl(file, 360, 0.75);
+    if (dataUrl.length > 10800) {
+      dataUrl = await compactDataUrlMaxChars(dataUrl, 330, 10500);
+    }
     if (!Array.isArray(q.optionImages)) q.optionImages = [];
     q.optionImages[optIdx] = dataUrl;
     // หากข้อความในตัวเลือกยังเป็นคำเริ่มต้น "ตัวเลือก 1" / "ตัวเลือกที่ 1" ให้ล้างออกอัตโนมัติเมื่อแนบรูปคำตอบ
     if (Array.isArray(q.options) && isDefaultPlaceholderOptionText(q.options[optIdx])) {
       q.options[optIdx] = `${letter}. `;
     }
-    q._uploadingOptionCount = (q._uploadingOptionCount || 0) + (appSettings.gasWebAppUrl ? 1 : 0);
+    const shouldTryDrive = Boolean(appSettings.gasWebAppUrl && !driveUploadKnownUnavailable);
+    q._uploadingOptionCount = (q._uploadingOptionCount || 0) + (shouldTryDrive ? 1 : 0);
     renderBuilderQuestions();
 
-    if (appSettings.gasWebAppUrl) {
+    if (shouldTryDrive) {
       showToast(`⏳ กำลังอัปโหลดรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1}...`);
       const res = await callGoogleScript({
         action: 'uploadQuestionImage',
@@ -2363,6 +2376,9 @@ async function handleBuilderOptionImageUpload(qIdx, optIdx, event) {
         if (res.fileId) localImageDataUrlCache[res.fileId] = dataUrl;
         renderBuilderQuestions();
         showToast(`☁️ อัปโหลดรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} สำเร็จ!`);
+      } else {
+        driveUploadKnownUnavailable = true;
+        showToast(`🖼️ แนบรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} เรียบร้อยแล้ว`);
       }
     } else {
       showToast(`🖼️ แนบรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} เรียบร้อยแล้ว`);
@@ -2408,29 +2424,85 @@ function removeBuilderQuestion(idx) {
 const SEED_DEMO_QUIZ_IDS = new Set(['QUIZ_HANA_ORIENT_25', 'QUIZ_THAI_ELEC_02']);
 const inFlightQuizSyncPromises = {};
 let autoSyncBatchRunning = false;
+let driveUploadKnownUnavailable = false;
+
+function compactDataUrlMaxChars(dataUrl, startMaxSide = 330, maxChars = 10500) {
+  return new Promise((resolve) => {
+    if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/') || dataUrl.length <= maxChars) {
+      return resolve(dataUrl);
+    }
+    const img = new Image();
+    img.onload = () => {
+      const attempts = [
+        { side: startMaxSide, q: 0.72 },
+        { side: 280, q: 0.66 },
+        { side: 240, q: 0.60 },
+        { side: 200, q: 0.55 }
+      ];
+      let best = dataUrl;
+      for (const att of attempts) {
+        let w = img.width || att.side;
+        let h = img.height || att.side;
+        if (w > att.side || h > att.side) {
+          if (w >= h) {
+            h = Math.max(1, Math.round((h * att.side) / w));
+            w = att.side;
+          } else {
+            w = Math.max(1, Math.round((w * att.side) / h));
+            h = att.side;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        best = canvas.toDataURL('image/jpeg', att.q);
+        if (best.length <= maxChars) {
+          return resolve(best);
+        }
+      }
+      resolve(best);
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+async function compactAllPendingOptionImagesInQuiz(quizObj) {
+  if (!quizObj || !Array.isArray(quizObj.questions)) return false;
+  let changed = false;
+  for (const q of quizObj.questions) {
+    if (!q) continue;
+    if (typeof q.imageUrl === 'string' && q.imageUrl.startsWith('data:image/') && q.imageUrl.length > 42000) {
+      const compactedQ = await compactDataUrlMaxChars(q.imageUrl, 680, 40000);
+      if (compactedQ && compactedQ !== q.imageUrl) {
+        q.imageUrl = compactedQ;
+        changed = true;
+      }
+    }
+    if (Array.isArray(q.optionImages)) {
+      for (let oi = 0; oi < q.optionImages.length; oi++) {
+        const raw = q.optionImages[oi];
+        if (typeof raw === 'string' && raw.startsWith('data:image/') && raw.length > 10800) {
+          const compacted = await compactDataUrlMaxChars(raw, 330, 10500);
+          if (compacted && compacted !== raw) {
+            q.optionImages[oi] = compacted;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
 
 function canCurrentTrainerAutoSyncQuiz(quiz) {
   if (!quiz || !currentTrainer || !(currentTrainer.username || currentTrainer.employeeId)) return false;
   if (isCurrentUserAdmin()) return true;
   return sameTrainerId(quiz.createdBy, getCurrentTrainerUsername());
-}
-
-function buildImmediateCloudQuizSnapshot(quiz) {
-  const snap = Object.assign({}, quiz);
-  delete snap._cloudSyncedFingerprint;
-  snap.questions = (quiz.questions || []).map(q => {
-    const qCopy = Object.assign({}, q);
-    if (typeof qCopy.imageUrl === 'string' && qCopy.imageUrl.startsWith('data:image/')) {
-      qCopy.imageUrl = '';
-    }
-    if (Array.isArray(qCopy.optionImages)) {
-      qCopy.optionImages = qCopy.optionImages.map(u =>
-        (typeof u === 'string' && u.startsWith('data:image/')) ? '' : (u || '')
-      );
-    }
-    return qCopy;
-  });
-  return snap;
 }
 
 function inspectQuizSyncHealth(quiz) {
@@ -2471,11 +2543,18 @@ function computeQuizSyncFingerprint(quiz) {
   if (!quiz) return '';
   const cleanTitle = String(quiz.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim();
   const qs = Array.isArray(quiz.questions) ? quiz.questions : [];
+  const mediaSig = (u) => {
+    if (!u || typeof u !== 'string') return '';
+    const t = u.trim();
+    if (!t) return '';
+    if (t.startsWith('data:image/')) return `B64_${t.length}_${t.slice(-24)}`;
+    return t;
+  };
   const qSig = qs.map(q => {
     if (!q) return '';
-    const imgSig = (typeof q.imageUrl === 'string' && !q.imageUrl.startsWith('data:image/')) ? q.imageUrl : (q.imageUrl ? 'BASE64' : '');
+    const imgSig = mediaSig(q.imageUrl);
     const optImgSig = Array.isArray(q.optionImages)
-      ? q.optionImages.map(u => (typeof u === 'string' && !u.startsWith('data:image/')) ? u : (u ? 'BASE64' : '')).join('~')
+      ? q.optionImages.map(mediaSig).join('~')
       : '';
     const optSig = Array.isArray(q.options) ? q.options.join('|') : '';
     const ansSig = Array.isArray(q.correctAnswer) ? q.correctAnswer.join(',') : String(q.correctAnswer ?? '');
@@ -2498,11 +2577,17 @@ async function ensureQuizSyncedToCloud(quiz, opts = {}) {
     }
   }
 
+  // ย่อรูปตัวเลือกที่ยังเป็น Base64 ขนาดใหญ่ให้กะทัดรัดก่อนเช็กลายนิ้วมือ/ซิงก์
+  const compactedChanged = await compactAllPendingOptionImagesInQuiz(quiz);
+  if (compactedChanged) {
+    saveAppState(false);
+  }
+
   if (!appSettings.gasWebAppUrl) return { status: 'local_only' };
 
   const health = inspectQuizSyncHealth(quiz);
   const currentFp = computeQuizSyncFingerprint(quiz);
-  if (!force && health.pendingBase64Count === 0 && !health.hasLegacyPrefix && quiz._cloudSyncedFingerprint === currentFp) {
+  if (!force && !health.hasLegacyPrefix && quiz._cloudSyncedFingerprint === currentFp) {
     return { status: 'already_synced' };
   }
 
@@ -2545,7 +2630,7 @@ async function ensureQuizSyncedToCloud(quiz, opts = {}) {
             }
           });
         }
-        if (syncRes.status === 'ok' && inspectQuizSyncHealth(quiz).pendingBase64Count === 0) {
+        if (syncRes.status === 'ok') {
           quiz._cloudSyncedFingerprint = computeQuizSyncFingerprint(quiz);
         }
       }
@@ -2590,8 +2675,8 @@ async function autoSyncPendingQuizzesInBackground(quizzesToSync) {
 }
 
 async function uploadAllPendingQuizImagesToDrive(quizObj, onProgress = null) {
-  if (!appSettings.gasWebAppUrl || !quizObj || !Array.isArray(quizObj.questions)) {
-    return { uploaded: 0, failed: 0 };
+  if (!appSettings.gasWebAppUrl || !quizObj || !Array.isArray(quizObj.questions) || driveUploadKnownUnavailable) {
+    return { uploaded: 0, failed: 0, driveSkipped: driveUploadKnownUnavailable };
   }
   const tasks = [];
   quizObj.questions.forEach((qItem, qi) => {
@@ -2608,51 +2693,63 @@ async function uploadAllPendingQuizImagesToDrive(quizObj, onProgress = null) {
     }
   });
 
-  if (tasks.length === 0) return { uploaded: 0, failed: 0 };
+  if (tasks.length === 0) return { uploaded: 0, failed: 0, driveSkipped: false };
 
   let uploaded = 0;
   let failed = 0;
-  const BATCH_SIZE = 4;
 
-  for (let i = 0; i < tasks.length; i += BATCH_SIZE) {
-    const batch = tasks.slice(i, i + BATCH_SIZE);
-    await Promise.all(batch.map(async (t) => {
-      const mimeMatch = t.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
-      const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-      const isOpt = t.kind === 'option';
-      const letter = isOpt ? getChoiceLetter(t.oi) : '';
-      const qNumLabel = isOpt ? `${t.qi + 1}_Opt${letter}` : (t.qi + 1);
-      const fName = isOpt ? `Q${t.qi + 1}_Opt${letter}_image.jpg` : `Q${t.qi + 1}_image.jpg`;
+  const runSingleDriveUpload = async (t) => {
+    const mimeMatch = t.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const isOpt = t.kind === 'option';
+    const letter = isOpt ? getChoiceLetter(t.oi) : '';
+    const qNumLabel = isOpt ? `${t.qi + 1}_Opt${letter}` : (t.qi + 1);
+    const fName = isOpt ? `Q${t.qi + 1}_Opt${letter}_image.jpg` : `Q${t.qi + 1}_image.jpg`;
 
-      const upRes = await callGoogleScript({
-        action: 'uploadQuestionImage',
-        quizTitle: quizObj.title,
-        questionNum: qNumLabel,
-        fileName: fName,
-        mimeType: mimeType,
-        base64Data: t.dataUrl,
-        rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
-      });
+    const upRes = await callGoogleScript({
+      action: 'uploadQuestionImage',
+      quizTitle: quizObj.title,
+      questionNum: qNumLabel,
+      fileName: fName,
+      mimeType: mimeType,
+      base64Data: t.dataUrl,
+      rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+    });
 
-      if (upRes && upRes.status === 'ok' && upRes.imageUrl) {
-        localImageDataUrlCache[upRes.imageUrl] = t.dataUrl;
-        if (upRes.fileId) localImageDataUrlCache[upRes.fileId] = t.dataUrl;
-        if (isOpt) {
-          t.qItem.optionImages[t.oi] = upRes.imageUrl;
-        } else {
-          t.qItem.imageUrl = upRes.imageUrl;
-          t.qItem.imageDriveFileId = upRes.fileId || '';
-          t.qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
-        }
-        uploaded++;
+    if (upRes && upRes.status === 'ok' && upRes.imageUrl) {
+      localImageDataUrlCache[upRes.imageUrl] = t.dataUrl;
+      if (upRes.fileId) localImageDataUrlCache[upRes.fileId] = t.dataUrl;
+      if (isOpt) {
+        t.qItem.optionImages[t.oi] = upRes.imageUrl;
       } else {
-        failed++;
+        t.qItem.imageUrl = upRes.imageUrl;
+        t.qItem.imageDriveFileId = upRes.fileId || '';
+        t.qItem.imageFolderUrl = upRes.folderUrl || DRIVE_IMAGES_ROOT_FOLDER_URL;
       }
+      uploaded++;
       if (onProgress) onProgress(uploaded + failed, tasks.length);
-    }));
+      return true;
+    }
+    failed++;
+    if (onProgress) onProgress(uploaded + failed, tasks.length);
+    return false;
+  };
+
+  // ทดสอบรูปแรกก่อน หาก Apps Script ยังไม่ได้เปิดสิทธิ์ DriveApp.createFile ให้สลับไปเก็บรูปลง Google Sheets / ImageStore โดยตรงทันทีโดยไม่เสียเวลารอ 60+ รูป!
+  const firstOk = await runSingleDriveUpload(tasks[0]);
+  if (!firstOk) {
+    driveUploadKnownUnavailable = true;
+    return { uploaded: 0, failed: 1, driveSkipped: true };
   }
 
-  return { uploaded, failed };
+  const remaining = tasks.slice(1);
+  const BATCH_SIZE = 4;
+  for (let i = 0; i < remaining.length; i += BATCH_SIZE) {
+    const batch = remaining.slice(i, i + BATCH_SIZE);
+    await Promise.all(batch.map(runSingleDriveUpload));
+  }
+
+  return { uploaded, failed, driveSkipped: false };
 }
 
 async function saveBuilderQuiz() {
@@ -2738,15 +2835,12 @@ async function saveBuilderQuiz() {
     if (appSettings.gasWebAppUrl) {
       if (saveBtn) saveBtn.textContent = `⏳ กำลังซิงก์ข้อสอบ ${cleanQuestions.length} ข้อ และรูปภาพขึ้นระบบอัตโนมัติ...`;
       showToast(`💾 กำลังบันทึกและซิงก์ชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) อัตโนมัติ...`);
-      const syncOut = await ensureQuizSyncedToCloud(savedQuiz, {
+      await ensureQuizSyncedToCloud(savedQuiz, {
         force: true,
         onProgress: (done, total) => {
           if (saveBtn) saveBtn.textContent = `⏳ กำลังอัปโหลดรูปภาพ (${done}/${total})...`;
         }
       });
-      if (syncOut?.upStats?.failed > 0) {
-        showToast(`⚠️ มีรูปภาพ ${syncOut.upStats.failed} รูปที่ยังอัปโหลดไม่สำเร็จ ระบบจะลองซิงก์ให้อัตโนมัติอีกครั้งเมื่อเปิดหน้าเว็บหรือเปิดห้องสอบ`);
-      }
     }
 
     closeModal('createQuizModal');
@@ -3391,26 +3485,17 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
   showToast(`🚀 เปิดห้องสอบ "${quiz.title}" ในห้อง ${newSession.roomCode} เรียบร้อยแล้ว!`);
 
   if (appSettings.gasWebAppUrl) {
-    const preHealth = inspectQuizSyncHealth(quiz);
+    // 1) เปิดห้องสอบ (startSession) บน Google Sheets ทันทีใน < 1 วินาที เพื่อให้มือถือสแกน QR Code เข้าสอบได้ทันที!
+    // 2) พร้อมซิงก์ชุดข้อสอบและรูปตัวเลือกทั้งหมด (ไม่ตัดรูป Base64 ทิ้ง!) ขึ้น Google Sheets / ImageStore อัตโนมัติควบคู่กันทันที
+    await compactAllPendingOptionImagesInQuiz(quiz);
     const needsQuizSave = quiz._cloudSyncedFingerprint !== computeQuizSyncFingerprint(quiz);
-    // 1) เปิดห้องสอบ (startSession) บน Google Sheets ทันทีใน < 1 วินาที เพื่อให้มือถือสแกน QR Code เข้าสอบได้ทันที 100%!
     if (needsQuizSave) {
-      const fastSnapshot = buildImmediateCloudQuizSnapshot(quiz);
       await Promise.all([
-        syncQuizToGoogleSheet(fastSnapshot),
-        callGoogleScript({ action: 'startSession', session: newSession })
+        callGoogleScript({ action: 'startSession', session: newSession }),
+        ensureQuizSyncedToCloud(quiz, { force: true })
       ]);
-      if (preHealth.pendingBase64Count === 0) {
-        quiz._cloudSyncedFingerprint = computeQuizSyncFingerprint(quiz);
-        saveAppState(false);
-      }
     } else {
       await callGoogleScript({ action: 'startSession', session: newSession });
-    }
-
-    // 2) หากยังมีรูปภาพใหม่ที่ยังไม่ได้อัปโหลดขึ้น Google Drive ให้ซิงก์ตามหลังในพื้นหลังโดยไม่บล็อกห้องสอบ
-    if (preHealth.pendingBase64Count > 0) {
-      ensureQuizSyncedToCloud(quiz, { force: true });
     }
   }
 }
@@ -4949,16 +5034,25 @@ function renderStudentCurrentQuestion() {
     const rawOpts = q.options || [];
     const optImgs = Array.isArray(q.optionImages) ? q.optionImages : [];
     const hasAnyOptImages = optImgs.some(u => Boolean(u && String(u).trim()));
-    const order = currentStudent.optionOrderMap?.[origQIdx] || rawOpts.map((_, i) => i);
+    const totalChoices = Math.max(rawOpts.length, hasAnyOptImages ? optImgs.length : 0);
+    let order = currentStudent.optionOrderMap?.[origQIdx];
+    if (!Array.isArray(order) || order.length !== totalChoices) {
+      order = Array.from({ length: totalChoices }, (_, i) => i);
+    }
     const buttonsHtml = order.map((origOptIdx, visualIdx) => {
       const opt = rawOpts[origOptIdx] || '';
       const origLetter = getChoiceLetter(origOptIdx);
       const displayLetter = getChoiceLetter(visualIdx);
       const cleanOpt = stripChoicePrefix(opt);
-      const optImgRaw = optImgs[origOptIdx] || '';
+      const optImgRaw = String(optImgs[origOptIdx] || '').trim();
       const showOptText = cleanOpt && !(optImgRaw && isDefaultPlaceholderOptionText(cleanOpt));
+      const dispOptImgUrl = optImgRaw ? getDisplayImageUrl(optImgRaw) : '';
+      const isDataImg = dispOptImgUrl.startsWith('data:');
       const optImgHtml = optImgRaw
-        ? `<img src="${escapeHtml(getDisplayImageUrl(optImgRaw))}" data-orig-url="${escapeHtml(optImgRaw)}" referrerpolicy="no-referrer" loading="eager" onerror="handleQuestionImageError(this)" class="stu-option-image" />`
+        ? `<div class="stu-option-img-box">
+             <img src="${escapeHtml(dispOptImgUrl)}" ${isDataImg ? '' : `data-orig-url="${escapeHtml(optImgRaw)}" onerror="handleQuestionImageError(this)"`} referrerpolicy="no-referrer" loading="eager" class="stu-option-image" />
+             <span class="stu-option-zoom-btn" onclick="openStudentOptionImageZoom(${origQIdx}, ${origOptIdx}, event)" title="ขยายรูปภาพ">🔍</span>
+           </div>`
         : '';
       const selectedClass = currentStudent.selectedOption === origLetter ? 'selected' : '';
       return `
@@ -4998,6 +5092,19 @@ function renderStudentCurrentQuestion() {
     ${imageHtml}
     <div>${inputHtml}</div>
   `;
+}
+
+function openStudentOptionImageZoom(origQIdx, origOptIdx, event) {
+  if (event) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  const session = appState.activeSession;
+  const quiz = appState.quizzes.find(q => q.id === session?.quizId) || appState.quizzes[0];
+  const rawUrl = quiz?.questions?.[origQIdx]?.optionImages?.[origOptIdx];
+  if (rawUrl) {
+    openImageLightbox(rawUrl);
+  }
 }
 
 function studentSelectOption(val) {
@@ -5334,11 +5441,10 @@ async function pullAllDataFromGoogleSheets(notify = false) {
 
           const hasMoreLocalQuestions = localHealth.questionCount > remoteHealth.questionCount;
           const hasMoreLocalMedia = localHealth.totalMediaCount > remoteHealth.totalMediaCount;
-          const hasPendingLocalBase64 = localHealth.pendingBase64Count > 0;
           const isLocalNewerTimestamp = localHealth.updatedMs > 0 && remoteHealth.updatedMs > 0 && (localHealth.updatedMs > remoteHealth.updatedMs + 1500);
 
-          if (hasMoreLocalQuestions || hasMoreLocalMedia || hasPendingLocalBase64 || isLocalNewerTimestamp) {
-            // เครื่องของผู้สอนมีจำนวนข้อมากกว่า / มีรูปตัวเลือกที่ยังไม่ได้ซิงก์ / แก้ไขใหม่กว่า -> รักษาข้อมูลผู้สอนไว้และคิวซิงก์ขึ้น Google Drive & Sheets อัตโนมัติทันที!
+          if (hasMoreLocalQuestions || hasMoreLocalMedia || isLocalNewerTimestamp) {
+            // เครื่องของผู้สอนมีจำนวนข้อมากกว่า / มีรูปตัวเลือกที่ฝั่ง Google Sheets ยังไม่มี (เช่น 68 > 0) / แก้ไขใหม่กว่า -> รักษาข้อมูลผู้สอนไว้และคิวซิงก์ขึ้นอัตโนมัติทันที!
             if (!localQuiz.createdBy && remoteQ.createdBy) {
               localQuiz.createdBy = remoteQ.createdBy;
             }
@@ -5357,7 +5463,7 @@ async function pullAllDataFromGoogleSheets(notify = false) {
             if (!remoteQ.createdBy && localQuiz.createdBy) {
               remoteQ.createdBy = localQuiz.createdBy;
             }
-            if (inspectQuizSyncHealth(remoteQ).pendingBase64Count === 0 && !remoteHadLegacyPrefix) {
+            if (!remoteHadLegacyPrefix) {
               remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
             } else {
               quizzesNeedingAutoPush.push(remoteQ);
@@ -5365,7 +5471,7 @@ async function pullAllDataFromGoogleSheets(notify = false) {
             appState.quizzes[idx] = remoteQ;
           }
         } else {
-          if (inspectQuizSyncHealth(remoteQ).pendingBase64Count === 0 && !remoteHadLegacyPrefix) {
+          if (!remoteHadLegacyPrefix) {
             remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
           } else {
             quizzesNeedingAutoPush.push(remoteQ);
@@ -5475,6 +5581,9 @@ async function syncQuizToGoogleSheet(quiz) {
   if (!appSettings.gasWebAppUrl || !quiz) return null;
   const cleanPayload = Object.assign({}, quiz);
   delete cleanPayload._cloudSyncedFingerprint;
+  if (driveUploadKnownUnavailable) {
+    cleanPayload.skipDriveUpload = true;
+  }
   return await callGoogleScript({ action: 'saveQuiz', quiz: cleanPayload });
 }
 
