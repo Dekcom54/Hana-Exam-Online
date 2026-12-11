@@ -22,7 +22,7 @@
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <!-- LZ-String (Compress Exam Data into Student URL for 100% instant mobile loading) -->
   <script src="https://cdn.jsdelivr.net/npm/lz-string@1.5.0/libs/lz-string.min.js"></script>
-  <link rel="stylesheet" href="css/style.css?v=20261210b" />
+  <link rel="stylesheet" href="css/style.css?v=20261210c" />
 </head>
 <body class="studio-theme">
 
@@ -741,7 +741,7 @@
           </div>
           <div class="form-group">
             <label>Room Name (รหัสห้องสอบ)</label>
-            <input type="text" id="stuRoomInput" list="availableRoomsDatalist" class="form-input" value="THANAT01" placeholder="พิมพ์รหัสห้อง เช่น THANAT01" style="text-transform:uppercase;font-weight:700;" />
+            <input type="text" id="stuRoomInput" list="availableRoomsDatalist" class="form-input" value="THANAT01" placeholder="พิมพ์รหัสห้อง เช่น THANAT01" oninput="handleStudentRoomInputChange()" onchange="handleStudentRoomInputChange()" style="text-transform:uppercase;font-weight:700;" />
             <datalist id="availableRoomsDatalist"></datalist>
           </div>
           <div class="form-group" id="stuNameGroup">
@@ -1478,6 +1478,6 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/app.js?v=20261210b"></script>
+  <script src="js/app.js?v=20261210c"></script>
 </body>
 </html>

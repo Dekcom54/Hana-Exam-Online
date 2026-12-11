@@ -928,14 +928,21 @@ window.addEventListener('DOMContentLoaded', async () => {
     ensureRoomExistsInList(urlRoom);
     appSettings.roomCode = urlRoom;
     document.getElementById('stuRoomInput').value = appSettings.roomCode;
+    // หากเปิดลิงก์สแกน QR ของห้องนี้โดยไม่มี &exam= และ activeSession เดิมในเครื่องเป็นของห้องอื่น (เช่นห้องเริ่มต้น THANAT01) ให้ล้างออกก่อนดึงจาก Google Sheets
+    if (params.get('mode') === 'student' && urlImportedExamForRoom !== urlRoom) {
+      if (appState.activeSession && String(appState.activeSession.roomCode || '').trim().toUpperCase() !== urlRoom) {
+        appState.activeSession = null;
+      }
+    }
     updateRoomBadges();
     renderRoomsManagement();
   }
 
   if (params.get('mode') === 'student') {
     showTrainerLoginGate(false);
+    studentRoomSyncInFlight = Boolean(appSettings.gasWebAppUrl);
     toggleStudentPortalMode(true);
-    // ดึงข้อสอบล่าสุดของห้องนั้นจาก Google Sheets ทันทีที่เปิดหน้ามือถือ
+    // ดึงข้อสอบล่าสุดของห้องนั้นจาก Google Sheets ทันทีที่เปิดหน้ามือถือ (สแกน QR Code)
     await syncStudentRoomSessionFromCloud(appSettings.roomCode);
   } else if (currentTrainer && (currentTrainer.username || currentTrainer.employeeId)) {
     showTrainerLoginGate(false);
@@ -1121,6 +1128,7 @@ function importExamFromUrlParam(encodedStr) {
       settings: cfg,
       startedAt: new Date().toISOString()
     };
+    urlImportedExamForRoom = roomCode;
 
     saveAppState(false);
     updateStudentDetectedQuizBanner();
@@ -1129,21 +1137,40 @@ function importExamFromUrlParam(encodedStr) {
   }
 }
 
+let studentRoomSyncInFlight = false;
+let urlImportedExamForRoom = '';
+let studentRoomInputDebounceTimer = null;
+
 function updateStudentDetectedQuizBanner() {
   const banner = document.getElementById('stuDetectedQuizBanner');
   if (!banner) return;
+  const targetRoom = String(document.getElementById('stuRoomInput')?.value || appSettings.roomCode || '').trim().toUpperCase();
   const session = appState.activeSession;
-  if (!session || session.status === 'finished' || session.status === 'cleared') {
-    banner.textContent = '⏳ ขณะนี้ยังไม่มีข้อสอบที่เปิดสอบในห้องนี้ กรุณารอผู้คุมสอบกด Launch';
-    banner.style.background = '#f8fafc';
-    banner.style.color = '#64748b';
+  const sessionMatchesRoom = Boolean(session && (!targetRoom || String(session.roomCode || '').trim().toUpperCase() === targetRoom));
+
+  if (!session || !sessionMatchesRoom || session.status === 'finished' || session.status === 'cleared') {
+    if (studentRoomSyncInFlight) {
+      banner.textContent = `🔄 กำลังเชื่อมต่อและดึงข้อสอบห้อง ${targetRoom || appSettings.roomCode || ''}...`;
+      banner.style.background = '#eff6ff';
+      banner.style.color = '#0369a1';
+    } else {
+      banner.textContent = '⏳ ขณะนี้ยังไม่มีข้อสอบที่เปิดสอบในห้องนี้ กรุณารอผู้คุมสอบกด Launch';
+      banner.style.background = '#f8fafc';
+      banner.style.color = '#64748b';
+    }
     return;
   }
-  const quiz = appState.quizzes.find(q => q.id === session.quizId) || appState.quizzes[0];
+  const quiz = appState.quizzes.find(q => q.id === session.quizId)
+    || appState.quizzes.find(q => session.quizTitle && q.title === session.quizTitle)
+    || null;
   if (quiz) {
     banner.style.background = '#eff6ff';
     banner.style.color = '#1e40af';
     banner.textContent = `📝 ชุดข้อสอบที่เปิดสอบ: ${quiz.title} (${(quiz.questions || []).length} ข้อ)`;
+  } else {
+    banner.style.background = '#eff6ff';
+    banner.style.color = '#1e40af';
+    banner.textContent = `📝 ห้องสอบเปิดแล้ว: ${session.quizTitle || 'กำลังโหลดชุดข้อสอบ...'}`;
   }
 
   // อัปเดตช่องกรอกตามเงื่อนไขที่ผู้ปล่อยข้อสอบตั้งไว้
@@ -1462,10 +1489,11 @@ function updateRoomBadges() {
 
   const qrImg = document.getElementById('inviteQrCodeImg');
   if (qrImg) {
-    // สำหรับ QR Code ใช้ลิงก์สั้นหากลิงก์ฝังข้อสอบยาวเกินความจุ QR
-    const shortUrl = `${window.location.origin}${window.location.pathname}?mode=student&room=${encodeURIComponent(code)}`;
-    const qrTarget = inviteUrl.length <= 900 ? inviteUrl : shortUrl;
-    qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(qrTarget)}`;
+    // สำหรับ QR Code ใช้ลิงก์สั้นที่คมชัดสแกนติดง่ายทุกกล้องมือถือ พร้อมแนบ sid ป้องกันแคชค้างบนมือถือ
+    const sidParam = (visibleSession && visibleSession.id) ? `&sid=${encodeURIComponent(visibleSession.id)}` : '';
+    const shortUrl = `${window.location.origin}${window.location.pathname}?mode=student&room=${encodeURIComponent(code)}${sidParam}`;
+    const qrTarget = (!appSettings.gasWebAppUrl && inviteUrl.length <= 600) ? inviteUrl : shortUrl;
+    qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&ecc=M&margin=8&data=${encodeURIComponent(qrTarget)}`;
   }
 
   populateRoomsDatalist();
@@ -2385,6 +2413,24 @@ function canCurrentTrainerAutoSyncQuiz(quiz) {
   if (!quiz || !currentTrainer || !(currentTrainer.username || currentTrainer.employeeId)) return false;
   if (isCurrentUserAdmin()) return true;
   return sameTrainerId(quiz.createdBy, getCurrentTrainerUsername());
+}
+
+function buildImmediateCloudQuizSnapshot(quiz) {
+  const snap = Object.assign({}, quiz);
+  delete snap._cloudSyncedFingerprint;
+  snap.questions = (quiz.questions || []).map(q => {
+    const qCopy = Object.assign({}, q);
+    if (typeof qCopy.imageUrl === 'string' && qCopy.imageUrl.startsWith('data:image/')) {
+      qCopy.imageUrl = '';
+    }
+    if (Array.isArray(qCopy.optionImages)) {
+      qCopy.optionImages = qCopy.optionImages.map(u =>
+        (typeof u === 'string' && u.startsWith('data:image/')) ? '' : (u || '')
+      );
+    }
+    return qCopy;
+  });
+  return snap;
 }
 
 function inspectQuizSyncHealth(quiz) {
@@ -3314,6 +3360,12 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
     teacherPacedIndex: 0
   };
 
+  const rawQuizTitle = String(quiz.title || '').trim();
+  const cleanQuizTitle = rawQuizTitle.replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || rawQuizTitle;
+  if (cleanQuizTitle && cleanQuizTitle !== quiz.title) {
+    quiz.title = cleanQuizTitle;
+  }
+
   const targetRoom = getTabRoomCode();
   const newSession = {
     id: 'SESS_' + Date.now(),
@@ -3334,21 +3386,33 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
   appState.activeSession = newSession;
   saveAppState();
   renderQuizLibrary();
+  updateRoomBadges();
+  switchTab('live');
+  showToast(`🚀 เปิดห้องสอบ "${quiz.title}" ในห้อง ${newSession.roomCode} เรียบร้อยแล้ว!`);
 
   if (appSettings.gasWebAppUrl) {
     const preHealth = inspectQuizSyncHealth(quiz);
-    const needsSyncBeforeLaunch = preHealth.pendingBase64Count > 0 || preHealth.hasLegacyPrefix || quiz._cloudSyncedFingerprint !== computeQuizSyncFingerprint(quiz);
-    if (needsSyncBeforeLaunch) {
-      showToast(`⏳ กำลังซิงก์ข้อสอบ "${quiz.title}" (${preHealth.questionCount} ข้อ) และรูปภาพขึ้นระบบอัตโนมัติก่อนเปิดห้องสอบ...`);
+    const needsQuizSave = quiz._cloudSyncedFingerprint !== computeQuizSyncFingerprint(quiz);
+    // 1) เปิดห้องสอบ (startSession) บน Google Sheets ทันทีใน < 1 วินาที เพื่อให้มือถือสแกน QR Code เข้าสอบได้ทันที 100%!
+    if (needsQuizSave) {
+      const fastSnapshot = buildImmediateCloudQuizSnapshot(quiz);
+      await Promise.all([
+        syncQuizToGoogleSheet(fastSnapshot),
+        callGoogleScript({ action: 'startSession', session: newSession })
+      ]);
+      if (preHealth.pendingBase64Count === 0) {
+        quiz._cloudSyncedFingerprint = computeQuizSyncFingerprint(quiz);
+        saveAppState(false);
+      }
+    } else {
+      await callGoogleScript({ action: 'startSession', session: newSession });
     }
-    await ensureQuizSyncedToCloud(quiz);
-    newSession.quizTitle = quiz.title;
-    saveAppState(false);
-    await callGoogleScript({ action: 'startSession', session: newSession });
-  }
 
-  switchTab('live');
-  showToast(`🚀 เปิดห้องสอบ "${quiz.title}" ในห้อง ${newSession.roomCode} เรียบร้อยแล้ว!`);
+    // 2) หากยังมีรูปภาพใหม่ที่ยังไม่ได้อัปโหลดขึ้น Google Drive ให้ซิงก์ตามหลังในพื้นหลังโดยไม่บล็อกห้องสอบ
+    if (preHealth.pendingBase64Count > 0) {
+      ensureQuizSyncedToCloud(quiz, { force: true });
+    }
+  }
 }
 
 function launchExitTicket() {
@@ -4072,46 +4136,94 @@ function syncStudentTeacherPacedIfActive() {
   }
 }
 
-async function syncStudentRoomSessionFromCloud(roomCode) {
-  if (!appSettings.gasWebAppUrl) return false;
-  const code = String(roomCode || appSettings.roomCode || 'THANAT01').toUpperCase().trim();
-  const data = await callGoogleScript({
-    action: 'getSessionByRoom',
-    room_code: code
-  });
-  if (data && data.status === 'ok' && data.quiz) {
-    const existingIdx = appState.quizzes.findIndex(q => q.id === data.quiz.id);
-    if (existingIdx !== -1) {
-      const localQ = appState.quizzes[existingIdx];
-      const localQs = localQ.questions || [];
-      const remoteQs = data.quiz.questions || [];
-      // ป้องกันการเขียนทับหากชุดข้อสอบในเครื่อง/ลิงก์เชิญมีจำนวนข้อมากกว่าชุดเก่าบนคลาวด์
-      if (localQs.length > remoteQs.length) {
-        data.quiz.questions = localQs;
-      } else {
-        remoteQs.forEach((rq, qi) => {
-          if (!rq.imageUrl && localQs[qi]?.imageUrl) {
-            rq.imageUrl = localQs[qi].imageUrl;
-          }
-          const hasRemoteOptImgs = Array.isArray(rq.optionImages) && rq.optionImages.some(Boolean);
-          const hasLocalOptImgs = Array.isArray(localQs[qi]?.optionImages) && localQs[qi].optionImages.some(Boolean);
-          if (!hasRemoteOptImgs && hasLocalOptImgs) {
-            rq.optionImages = localQs[qi].optionImages;
-          }
-        });
-      }
-      appState.quizzes[existingIdx] = data.quiz;
-    } else {
-      appState.quizzes.unshift(data.quiz);
-    }
-    if (data.session) {
-      appState.activeSession = data.session;
-    }
-    saveAppState(false);
-    updateStudentDetectedQuizBanner();
-    return true;
+function handleStudentRoomInputChange() {
+  const rawRoom = String(document.getElementById('stuRoomInput')?.value || '').trim().toUpperCase();
+  const badge = document.getElementById('studentRoomBadge');
+  if (badge && rawRoom) badge.textContent = 'ROOM: ' + rawRoom;
+  if (rawRoom) appSettings.roomCode = rawRoom;
+  updateStudentDetectedQuizBanner();
+  if (studentRoomInputDebounceTimer) clearTimeout(studentRoomInputDebounceTimer);
+  if (rawRoom.length >= 3 && appSettings.gasWebAppUrl) {
+    studentRoomInputDebounceTimer = setTimeout(() => {
+      syncStudentRoomSessionFromCloud(rawRoom);
+    }, 400);
   }
-  return false;
+}
+
+async function syncStudentRoomSessionFromCloud(roomCode) {
+  const code = String(roomCode || appSettings.roomCode || 'THANAT01').toUpperCase().trim();
+  if (!appSettings.gasWebAppUrl || !code) {
+    studentRoomSyncInFlight = false;
+    updateStudentDetectedQuizBanner();
+    return false;
+  }
+  studentRoomSyncInFlight = true;
+  updateStudentDetectedQuizBanner();
+  try {
+    const data = await callGoogleScript({
+      action: 'getSessionByRoom',
+      room_code: code
+    });
+    if (data && data.status === 'ok' && data.session) {
+      let resolvedQuiz = data.quiz || null;
+      // Fallback: หาก getSessionByRoom ยังไม่เจอ quiz ให้ค้นหาจาก getAllData ด้วย quizId หรือชื่อข้อสอบ
+      if (!resolvedQuiz) {
+        const allData = await callGoogleScript({ action: 'getAllData' });
+        if (allData && allData.status === 'ok' && Array.isArray(allData.quizzes)) {
+          const targetTitle = String(data.session.quizTitle || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').toLowerCase();
+          resolvedQuiz = allData.quizzes.find(q => String(q.id) === String(data.session.quizId))
+            || (targetTitle ? allData.quizzes.find(q => String(q.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').toLowerCase() === targetTitle) : null)
+            || null;
+        }
+      }
+      if (resolvedQuiz) {
+        const existingIdx = appState.quizzes.findIndex(q => q.id === resolvedQuiz.id);
+        if (existingIdx !== -1) {
+          const localQ = appState.quizzes[existingIdx];
+          const localQs = localQ.questions || [];
+          const remoteQs = resolvedQuiz.questions || [];
+          // ป้องกันการเขียนทับหากชุดข้อสอบในเครื่อง/ลิงก์เชิญมีจำนวนข้อมากกว่าชุดเก่าบนคลาวด์
+          if (localQs.length > remoteQs.length) {
+            resolvedQuiz.questions = localQs;
+          } else {
+            remoteQs.forEach((rq, qi) => {
+              if (!rq.imageUrl && localQs[qi]?.imageUrl) {
+                rq.imageUrl = localQs[qi].imageUrl;
+              }
+              const hasRemoteOptImgs = Array.isArray(rq.optionImages) && rq.optionImages.some(Boolean);
+              const hasLocalOptImgs = Array.isArray(localQs[qi]?.optionImages) && localQs[qi].optionImages.some(Boolean);
+              if (!hasRemoteOptImgs && hasLocalOptImgs) {
+                rq.optionImages = localQs[qi].optionImages;
+              }
+            });
+          }
+          appState.quizzes[existingIdx] = resolvedQuiz;
+        } else {
+          appState.quizzes.unshift(resolvedQuiz);
+        }
+      }
+      appState.activeSession = data.session;
+      if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+        appState.activeSessionsByRoom = {};
+      }
+      appState.activeSessionsByRoom[code] = data.session;
+      if (Array.isArray(appState.clearedSessionIds)) {
+        appState.clearedSessionIds = appState.clearedSessionIds.filter(id => id !== data.session.id);
+      }
+      saveAppState(false);
+      return true;
+    }
+    if (data && data.status === 'empty' && urlImportedExamForRoom !== code) {
+      if (appState.activeSession && String(appState.activeSession.roomCode || '').trim().toUpperCase() === code) {
+        appState.activeSession = null;
+        saveAppState(false);
+      }
+    }
+    return false;
+  } finally {
+    studentRoomSyncInFlight = false;
+    updateStudentDetectedQuizBanner();
+  }
 }
 
 // ================= EMPLOYEE DIRECTORY AUTO-LOOKUP (GOOGLE SHEET) =================
@@ -4431,8 +4543,17 @@ async function studentEnterRoom() {
   }
 
   await syncStudentRoomSessionFromCloud(room);
+  let session = appState.activeSession;
+  let sessionMatchesRoom = Boolean(session && String(session.roomCode || '').trim().toUpperCase() === room);
 
-  const session = appState.activeSession;
+  // หากเพิ่งกด Launch บนเครื่องผู้สอนเมื่อสักครู่ ให้ลองเช็กซ้ำอีก 1 ครั้งหลัง 600ms ก่อนแจ้งว่ายังไม่เปิดสอบ
+  if ((!session || !sessionMatchesRoom || session.status === 'finished' || session.status === 'cleared') && appSettings.gasWebAppUrl) {
+    await new Promise(r => setTimeout(r, 600));
+    await syncStudentRoomSessionFromCloud(room);
+    session = appState.activeSession;
+    sessionMatchesRoom = Boolean(session && String(session.roomCode || '').trim().toUpperCase() === room);
+  }
+
   const cfg = session?.settings || {};
 
   // ค้นหาชื่อพนักงานอัตโนมัติจากรหัสพนักงานหากยังไม่ได้ดึงชื่อ
@@ -4452,7 +4573,7 @@ async function studentEnterRoom() {
 
   const department = String(currentResolvedEmployee?.department || '').trim();
 
-  if (!session || session.status === 'finished' || session.status === 'cleared') {
+  if (!session || !sessionMatchesRoom || session.status === 'finished' || session.status === 'cleared') {
     if (joinBtn) {
       joinBtn.disabled = false;
       joinBtn.textContent = 'เข้าสู่ห้องสอบ (Join Exam Room)';
@@ -5126,16 +5247,61 @@ function recalculateStudentScore(resp, quiz) {
 }
 
 // ================= GOOGLE SHEETS SYNC =================
+const GAS_READ_GET_ACTIONS = new Set([
+  'ping',
+  'getSessionByRoom',
+  'getStudentProgress',
+  'lookupEmployee',
+  'getEmployeeDirectory',
+  'getLiveSessionData'
+]);
+
 async function callGoogleScript(payload) {
-  if (!appSettings.gasWebAppUrl) return null;
+  if (!appSettings.gasWebAppUrl || !payload) return null;
+  const baseUrl = appSettings.gasWebAppUrl;
+  const action = String(payload.action || '');
+
+  // สำหรับคำสั่งอ่านข้อมูลขนาดเล็ก (เช่น มือถือสแกน QR เข้าห้องสอบบน iOS ตัวสแกนโค้ด / LINE / Safari) ใช้ GET + cache-buster ก่อนเพื่อหลบปัญหา POST Redirect ข้ามโดเมนบน WebView มือถือ แล้วมี POST เป็น Fallback
+  if (GAS_READ_GET_ACTIONS.has(action)) {
+    try {
+      const qs = new URLSearchParams();
+      Object.entries(payload).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && typeof v !== 'object') {
+          qs.set(k, String(v));
+        }
+      });
+      qs.set('_ts', String(Date.now()));
+      const sep = baseUrl.includes('?') ? '&' : '?';
+      const getRes = await fetch(`${baseUrl}${sep}${qs.toString()}`, {
+        method: 'GET',
+        cache: 'no-store'
+      });
+      const parsed = await getRes.json();
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (getErr) {
+      // Fallback ไปใช้ POST ด้านล่าง
+    }
+  }
+
   try {
-    const res = await fetch(appSettings.gasWebAppUrl, {
+    const res = await fetch(baseUrl, {
       method: 'POST',
+      cache: 'no-store',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify(payload)
     });
     return await res.json();
   } catch (err) {
+    if (action === 'getAllData' || action === 'getTrainerAccounts') {
+      try {
+        const sep = baseUrl.includes('?') ? '&' : '?';
+        const fbRes = await fetch(`${baseUrl}${sep}action=${encodeURIComponent(action)}&_ts=${Date.now()}`, {
+          method: 'GET',
+          cache: 'no-store'
+        });
+        return await fbRes.json();
+      } catch (e2) {}
+    }
     console.warn('Google Script Sync warning:', err);
     return null;
   }
@@ -5345,11 +5511,26 @@ async function manualSyncFromGoogleSheet() {
 
 async function pollLiveFromGoogleSheet(notify = false) {
   if (!appSettings.gasWebAppUrl) return;
+
+  const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
+  if (isStudentViewOpen) {
+    const loginStepVisible = document.getElementById('studentLoginStep')?.style.display !== 'none';
+    const stuTypedRoom = String(document.getElementById('stuRoomInput')?.value || appSettings.roomCode || '').trim().toUpperCase();
+    const curSess = appState.activeSession;
+    const sessMatchesStuRoom = Boolean(curSess && String(curSess.roomCode || '').trim().toUpperCase() === stuTypedRoom);
+    // หากผู้เข้าสอบสแกน QR รออยู่หน้าเข้าห้องสอบ ให้ดึงสถานะห้องสอบอัตโนมัติทุก 3.5 วินาที ทันทีที่ผู้สอนกด Launch จะขึ้นชื่อข้อสอบให้เข้าสอบได้ทันทีโดยไม่ต้องสแกนใหม่!
+    if (loginStepVisible && stuTypedRoom && (!curSess || !sessMatchesStuRoom || curSess.status === 'finished' || curSess.status === 'cleared')) {
+      if (!studentRoomSyncInFlight) {
+        await syncStudentRoomSessionFromCloud(stuTypedRoom);
+      }
+      return;
+    }
+  }
+
   // หากหน้า Live Results ถูกล้างแล้วและไม่มี activeSession ในเครื่อง ให้ไม่ดึง session เก่ากลับมา
   if (!appState.activeSession && !notify) return;
 
-  const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
-  const activeRoom = (isStudentViewOpen ? (currentStudent.roomCode || getTabRoomCode()) : getTabRoomCode()).toUpperCase().trim();
+  const activeRoom = (isStudentViewOpen ? (currentStudent.roomCode || String(document.getElementById('stuRoomInput')?.value || getTabRoomCode())) : getTabRoomCode()).toUpperCase().trim();
   const clearedSet = new Set(appState.clearedSessionIds || []);
   const data = await callGoogleScript({ action: 'getAllData' });
   if (data && data.status === 'ok') {
