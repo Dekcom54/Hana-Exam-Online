@@ -1372,6 +1372,11 @@ function switchTab(tabName) {
   const target = document.getElementById('view-' + tabName);
   if (target) target.classList.add('active');
 
+  const mainContainer = document.querySelector('.main-container');
+  if (mainContainer) {
+    mainContainer.classList.toggle('wide-view', tabName === 'live' || tabName === 'reports');
+  }
+
   if (tabName === 'library') {
     // ป้องกันกรณีเบราว์เซอร์ (Edge/Chrome) เติมรหัสผู้สอนลงช่องค้นหาอัตโนมัติ
     const searchEl = document.getElementById('quizSearchInput');
@@ -1407,6 +1412,7 @@ function toggleStudentPortalMode(forceStudent) {
 
   document.querySelectorAll('.view-section').forEach(sec => sec.classList.remove('active'));
   if (goStudent) {
+    document.querySelector('.main-container')?.classList.remove('wide-view');
     document.getElementById('view-student').classList.add('active');
     document.getElementById('stuRoomInput').value = appSettings.roomCode;
     document.getElementById('studentRoomBadge').textContent = 'ROOM: ' + appSettings.roomCode;
@@ -3586,6 +3592,14 @@ function extractNumericEmpId(resp) {
   return { hasNum: false, num: Number.MAX_SAFE_INTEGER };
 }
 
+function getResponseEmployeeKey(resp) {
+  const info = extractNumericEmpId(resp);
+  if (info.hasNum) return 'EMP:' + info.num;
+  const idStr = String(resp?.studentId || '').trim().toLowerCase();
+  if (idStr) return 'ID:' + idStr;
+  return 'NAME:' + String(resp?.studentName || '').trim().toLowerCase();
+}
+
 function compareStudentsByEmpIdAsc(a, b) {
   const infoA = extractNumericEmpId(a);
   const infoB = extractNumericEmpId(b);
@@ -3594,7 +3608,18 @@ function compareStudentsByEmpIdAsc(a, b) {
   } else if (infoA.hasNum !== infoB.hasNum) {
     return infoA.hasNum ? -1 : 1;
   }
-  return String(a?.studentName || '').localeCompare(String(b?.studentName || ''), 'th', { numeric: true });
+  const keyA = getResponseEmployeeKey(a);
+  const keyB = getResponseEmployeeKey(b);
+  if (keyA !== keyB) {
+    return String(a?.studentName || '').localeCompare(String(b?.studentName || ''), 'th', { numeric: true });
+  }
+  // กรณีเป็นพนักงานคนเดียวกันที่สอบแก้ตัวหลายรอบ ให้เรียงจากรอบที่ 1 ลงมารอบที่ 2, 3... ตามลำดับเวลา
+  const attA = Number(a?.attemptCount || 1);
+  const attB = Number(b?.attemptCount || 1);
+  if (attA !== attB) return attA - attB;
+  const startCmp = String(a?.startedAt || '').localeCompare(String(b?.startedAt || ''));
+  if (startCmp !== 0) return startCmp;
+  return String(a?.id || '').localeCompare(String(b?.id || ''));
 }
 
 function sortStudentResponsesAsc(list) {
@@ -3604,7 +3629,7 @@ function sortStudentResponsesAsc(list) {
 function getResponsesForSession(session) {
   if (!session) return [];
   const clearedSet = new Set(appState.clearedSessionIds || []);
-  const filtered = (appState.responses || []).filter(r => {
+  const rawFiltered = (appState.responses || []).filter(r => {
     if (!r) return false;
     if (clearedSet.has(r.sessionId)) return false;
     if (String(r.sessionId) === String(session.id)) return true;
@@ -3615,7 +3640,24 @@ function getResponsesForSession(session) {
     }
     return false;
   });
-  return sortStudentResponsesAsc(filtered);
+  // กรองแถวว่างซ้ำซ้อน (0 คำตอบ) ออกเฉพาะกรณีที่พนักงานคนนั้นมีแถวกำลังทำอื่นอยู่แล้ว แต่ถ้าเพิ่งเริ่มสอบแก้ตัวรอบใหม่ให้แสดงแถวรอบใหม่ได้ทันที
+  const sorted = sortStudentResponsesAsc(rawFiltered);
+  const byEmp = new Map();
+  sorted.forEach(r => {
+    const k = getResponseEmployeeKey(r);
+    if (!byEmp.has(k)) byEmp.set(k, []);
+    byEmp.get(k).push(r);
+  });
+  const cleaned = [];
+  byEmp.forEach(rows => {
+    rows.forEach((r, idx) => {
+      const ansCnt = Object.keys(r.answers || {}).length;
+      const isTrailingOrOnly = idx === rows.length - 1;
+      if (ansCnt === 0 && !r.completed && !isTrailingOrOnly) return;
+      cleaned.push(r);
+    });
+  });
+  return sortStudentResponsesAsc(cleaned);
 }
 
 function getDeliveryMethodLabel(method) {
@@ -3681,7 +3723,8 @@ function renderLiveResultsTable() {
 
   const questions = quiz.questions || [];
   const responses = getResponsesForSession(session);
-  if (navCounter) navCounter.textContent = responses.length;
+  const uniqueEmpCount = new Set(responses.map(r => getResponseEmployeeKey(r))).size;
+  if (navCounter) navCounter.textContent = uniqueEmpCount;
 
   // Teacher Paced Controls Bar
   const tpBar = document.getElementById('teacherPacedBar');
@@ -3751,7 +3794,14 @@ function renderLiveResultsTable() {
     document.getElementById('liveTableBody'),
     questions,
     responses,
-    { showNames, showResponses, showResults, showMonitoringBadge: Boolean(session.settings?.activityMonitoring) }
+    {
+      showNames,
+      showResponses,
+      showResults,
+      showMonitoringBadge: Boolean(session.settings?.activityMonitoring),
+      contextType: 'live',
+      passCriteria: quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80
+    }
   );
 }
 
@@ -3789,7 +3839,18 @@ function renderLiveTopLeaderboard(responses, opts = {}) {
     return String(a.finishedAt || a.updatedAt || '').localeCompare(String(b.finishedAt || b.updatedAt || ''));
   });
 
-  const top3 = ranked.slice(0, 3);
+  // เก็บเฉพาะรอบที่ดีที่สุดของพนักงานแต่ละคน ไม่ให้คนเดียวที่สอบหลายรอบขึ้นซ้ำบนแท่น Top 1-3
+  const seenEmpKeys = new Set();
+  const uniqueRanked = [];
+  ranked.forEach(r => {
+    const k = getResponseEmployeeKey(r);
+    if (!seenEmpKeys.has(k)) {
+      seenEmpKeys.add(k);
+      uniqueRanked.push(r);
+    }
+  });
+
+  const top3 = uniqueRanked.slice(0, 3);
   const trophies = ['🏆', '🥈', '🥉'];
   const rankTitles = ['อันดับ 1 (สูงสุด & เร็วสุด)', 'อันดับ 2', 'อันดับ 3'];
 
@@ -3828,11 +3889,26 @@ function renderLiveTopLeaderboard(responses, opts = {}) {
 
 function renderMatrixIntoElements(thead, tbody, questions, responses, opts = {}) {
   if (!thead || !tbody) return;
-  const { showNames = true, showResponses = true, showResults = true, showMonitoringBadge = false } = opts;
+  const {
+    showNames = true,
+    showResponses = true,
+    showResults = true,
+    showMonitoringBadge = false,
+    contextType = 'live',
+    passCriteria = 80
+  } = opts;
   const sortedResponses = sortStudentResponsesAsc(responses);
 
+  // นับจำนวนรอบสอบของพนักงานแต่ละคน เพื่อแสดงป้ายกำกับ ครั้งที่ 1 / แก้ตัวครั้งที่ 2, 3... เรียงลงมาด้านล่าง
+  const empRowTotals = new Map();
+  sortedResponses.forEach(r => {
+    const k = getResponseEmployeeKey(r);
+    empRowTotals.set(k, (empRowTotals.get(k) || 0) + 1);
+  });
+  const empRowRunningIdx = new Map();
+
   const qHeadersHtml = (questions || []).map((q, idx) =>
-    `<th class="q-col-header color-${idx % 5}" title="${escapeHtml(q.text)}">${idx + 1}</th>`
+    `<th class="q-col-header color-${idx % 5}" onclick="openLiveQuestionHeaderModal('${contextType}', ${idx})" title="คลิกเพื่อดูโจทย์และสถิติข้อที่ ${idx + 1}: ${escapeHtml(q.text)}">${idx + 1}</th>`
   ).join('');
 
   thead.innerHTML = `
@@ -3844,65 +3920,451 @@ function renderMatrixIntoElements(thead, tbody, questions, responses, opts = {})
   `;
 
   const rowsHtml = sortedResponses.map((resp, rIdx) => {
+    const empKey = getResponseEmployeeKey(resp);
+    const seqInList = (empRowRunningIdx.get(empKey) || 0) + 1;
+    empRowRunningIdx.set(empKey, seqInList);
+    const totalRowsForEmp = empRowTotals.get(empKey) || 1;
+    const attNum = Math.max(seqInList, totalRowsForEmp > 1 ? seqInList : Number(resp.attemptCount || 1));
+
     const displayName = showNames ? escapeHtml(resp.studentName) : `Examinee #${rIdx + 1}`;
-    const displayScore = showResults ? `${resp.percent || 0}%` : '—';
+    const pctNum = Number(resp.percent || 0);
+    const isRowPassed = pctNum >= Number(passCriteria || 80);
+    const displayScore = showResults ? `${pctNum}%` : '—';
+    const scoreColor = !showResults
+      ? '#475569'
+      : (resp.completed ? (isRowPassed ? '#15803d' : '#b91c1c') : '#0369a1');
+
+    let attemptBadgeHtml = '';
+    if (totalRowsForEmp > 1 || attNum > 1) {
+      if (attNum === 1) {
+        attemptBadgeHtml = `<span class="attempt-badge-pill ${isRowPassed && resp.completed ? 'att-passed' : 'att-first'}">ครั้งที่ 1${isRowPassed && resp.completed ? ' ✓' : ''}</span>`;
+      } else if (isRowPassed && resp.completed) {
+        attemptBadgeHtml = `<span class="attempt-badge-pill att-passed">แก้ตัวครั้งที่ ${attNum} ✓</span>`;
+      } else {
+        attemptBadgeHtml = `<span class="attempt-badge-pill att-retry">แก้ตัวครั้งที่ ${attNum}</span>`;
+      }
+    }
+
     const switches = Number(resp.tabSwitches || 0);
     const monBadge = (showMonitoringBadge && switches > 0)
       ? `<span title="สลับหน้าจอ ${switches} ครั้ง" style="background:#fee2e2;color:#b91c1c;font-size:0.7rem;padding:1px 5px;border-radius:4px;font-weight:700;">⚠ ${switches}</span>`
       : '';
 
+    const respLookupToken = escapeHtml(String(resp.id || ('IDX_' + rIdx)));
+
     const cellsHtml = (questions || []).map((q, qIdx) => {
       const ansObj = resp.answers ? resp.answers[qIdx] : null;
+      const clickAttr = `onclick="openLiveAnswerInspectModal('${contextType}', '${respLookupToken}', ${qIdx})" title="คลิกเพื่อดูโจทย์และคำตอบข้อที่ ${qIdx + 1}"`;
       if (!ansObj || ansObj.value === undefined || ansObj.value === '') {
-        return `<td class="ans-cell empty"></td>`;
+        return `<td class="ans-cell empty" ${clickAttr}></td>`;
       }
       if (!showResponses) {
-        return `<td class="ans-cell answered-neutral">•••</td>`;
+        return `<td class="ans-cell answered-neutral" ${clickAttr}>•••</td>`;
       }
       const valText = escapeHtml(String(ansObj.value));
       if (!showResults) {
-        return `<td class="ans-cell answered-neutral">${valText}</td>`;
+        return `<td class="ans-cell answered-neutral" ${clickAttr}>${valText}</td>`;
       }
       const isCorrect = Boolean(ansObj.isCorrect);
       const cellClass = isCorrect ? 'correct' : 'wrong';
       const icon = isCorrect ? '✓' : '✕';
-      return `<td class="ans-cell ${cellClass}">${icon} ${valText}</td>`;
+      return `<td class="ans-cell ${cellClass}" ${clickAttr}>${icon} ${valText}</td>`;
     }).join('');
 
     return `
       <tr>
-        <td>
+        <td class="sticky-name-col">
           <div class="student-name-cell">
-            <span class="online-dot-green"></span>
+            <span class="online-dot-green" style="background:${resp.completed ? (isRowPassed ? '#22c55e' : '#f59e0b') : '#38bdf8'};"></span>
             <span>${displayName}</span>
+            ${attemptBadgeHtml}
             ${monBadge}
           </div>
         </td>
-        <td class="student-score-cell">${displayScore}</td>
+        <td class="student-score-cell sticky-score-col" style="color:${scoreColor};">${displayScore}</td>
         ${cellsHtml}
       </tr>
     `;
   }).join('');
 
-  const totalStudents = (responses || []).length;
+  const totalRows = sortedResponses.length;
+  const uniqueStudents = empRowTotals.size;
+  const totalLabel = totalRows > uniqueStudents
+    ? `${uniqueStudents} คน (${totalRows} รอบ) &nbsp; Class Total`
+    : `${totalRows} &nbsp; Class Total`;
+
   const classTotalCells = (questions || []).map((q, qIdx) => {
-    if (totalStudents === 0 || !showResults) return `<td>0%</td>`;
+    if (totalRows === 0 || !showResults) return `<td>0%</td>`;
     let correctCount = 0;
-    responses.forEach(r => {
+    sortedResponses.forEach(r => {
       if (r.answers && r.answers[qIdx] && r.answers[qIdx].isCorrect) {
         correctCount++;
       }
     });
-    const pct = Math.round((correctCount / totalStudents) * 100);
-    return `<td>${pct}%</td>`;
+    const pct = Math.round((correctCount / totalRows) * 100);
+    return `<td onclick="openLiveQuestionHeaderModal('${contextType}', ${qIdx})" style="cursor:pointer;" title="คลิกดูสรุปโจทย์ข้อที่ ${qIdx + 1}">${pct}%</td>`;
   }).join('');
 
   tbody.innerHTML = rowsHtml + `
     <tr class="class-total-row">
-      <td colspan="2">${totalStudents} &nbsp; Class Total</td>
+      <td colspan="2" class="sticky-total-col">${totalLabel}</td>
       ${classTotalCells}
     </tr>
   `;
+}
+
+let liveInspectState = {
+  contextType: 'live',
+  respToken: '',
+  qIdx: 0
+};
+
+function resolveInspectDataset(contextType) {
+  if (contextType === 'report') {
+    const report = getReportById(currentReportDetailId);
+    if (!report) return null;
+    return {
+      title: report.quizTitle || 'Report',
+      passCriteria: Number(report.passRateThreshold ?? 80),
+      questions: report.questions || [],
+      responses: sortStudentResponsesAsc(report.responses || []),
+      showNames: document.getElementById('reportToggleShowNames')?.checked ?? true
+    };
+  }
+  const session = appState.activeSession;
+  if (!session) return null;
+  const quiz = appState.quizzes.find(q => q.id === session.quizId) || appState.quizzes[0];
+  if (!quiz) return null;
+  return {
+    title: quiz.title || 'Live Results',
+    passCriteria: quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80,
+    questions: quiz.questions || [],
+    responses: sortStudentResponsesAsc(getResponsesForSession(session)),
+    showNames: document.getElementById('toggleShowNames')?.checked ?? true
+  };
+}
+
+function openLiveAnswerInspectModal(contextType, respToken, qIdx) {
+  const ds = resolveInspectDataset(contextType);
+  if (!ds || !ds.questions.length) return;
+
+  let targetIdx = ds.responses.findIndex(r => String(r.id || '') === String(respToken));
+  if (targetIdx === -1 && String(respToken).startsWith('IDX_')) {
+    targetIdx = Number(String(respToken).replace('IDX_', '')) || 0;
+  }
+  if (targetIdx < 0 || targetIdx >= ds.responses.length) return;
+
+  const resp = ds.responses[targetIdx];
+  const safeQIdx = Math.min(Math.max(0, Number(qIdx) || 0), ds.questions.length - 1);
+  liveInspectState = {
+    contextType,
+    respToken: String(resp.id || ('IDX_' + targetIdx)),
+    qIdx: safeQIdx
+  };
+
+  const q = ds.questions[safeQIdx];
+  const ansObj = resp.answers ? resp.answers[safeQIdx] : null;
+  const hasAnswered = Boolean(ansObj && ansObj.value !== undefined && String(ansObj.value) !== '');
+  const isCorrect = Boolean(hasAnswered && ansObj.isCorrect);
+  const stuVal = hasAnswered ? String(ansObj.value).trim() : '';
+
+  // คำนวณรอบที่เท่าไรของพนักงานคนนี้
+  const empKey = getResponseEmployeeKey(resp);
+  const sameEmpRows = ds.responses.filter(r => getResponseEmployeeKey(r) === empKey);
+  const seqNum = sameEmpRows.indexOf(resp) + 1;
+  const attNum = Math.max(seqNum, sameEmpRows.length > 1 ? seqNum : Number(resp.attemptCount || 1));
+  const attLabel = (sameEmpRows.length > 1 || attNum > 1)
+    ? (attNum === 1 ? ' (ครั้งที่ 1)' : ` (แก้ตัวครั้งที่ ${attNum})`)
+    : '';
+
+  const stuDisplayName = ds.showNames ? (resp.studentName || '-') : `Examinee #${targetIdx + 1}`;
+  const titleEl = document.getElementById('liveInspectModalTitle');
+  const subEl = document.getElementById('liveInspectModalSubtitle');
+  const bodyEl = document.getElementById('liveInspectModalBody');
+  if (!bodyEl) return;
+
+  if (titleEl) {
+    titleEl.textContent = `👤 ${stuDisplayName}${attLabel}`;
+  }
+  if (subEl) {
+    const totalAns = Object.keys(resp.answers || {}).length;
+    subEl.textContent = `${ds.title} • คะแนนรวมรอบนี้: ${resp.score || 0}/${ds.questions.length} ข้อ (${resp.percent || 0}%) • ตอบแล้ว ${totalAns}/${ds.questions.length} ข้อ`;
+  }
+
+  // แถบปุ่มหมายเลขข้อทั้งหมดของพนักงานคนนี้ (คลิกข้ามไปดูข้อไหนก็ได้ทันที)
+  const pillsHtml = ds.questions.map((_, i) => {
+    const a = resp.answers ? resp.answers[i] : null;
+    const answered = Boolean(a && a.value !== undefined && String(a.value) !== '');
+    const cls = !answered ? '' : (a.isCorrect ? 'is-right' : 'is-wrong');
+    const activeCls = i === safeQIdx ? 'is-active' : '';
+    return `<button type="button" class="inspect-q-pill ${cls} ${activeCls}" onclick="jumpToLiveAnswerInspectQuestion(${i})" title="ดูข้อที่ ${i + 1}">${i + 1}</button>`;
+  }).join('');
+
+  const statusBannerHtml = !hasAnswered
+    ? `<span class="soc-code-pill" style="background:#f1f5f9;color:#475569;padding:5px 12px;border-radius:999px;font-size:0.84rem;">⏳ ยังไม่ได้ตอบข้อนี้</span>`
+    : (isCorrect
+      ? `<span class="soc-code-pill" style="background:#dcfce7;color:#166534;padding:5px 12px;border-radius:999px;font-size:0.84rem;">✅ ตอบถูก (+${Number(q.points || 1)} คะแนน)</span>`
+      : `<span class="soc-code-pill" style="background:#fee2e2;color:#991b1b;padding:5px 12px;border-radius:999px;font-size:0.84rem;">❌ ตอบผิด (เลือก ${escapeHtml(stuVal)} • เฉลยคือ ${escapeHtml(String(q.correctAnswer || '-'))})</span>`);
+
+  const qImgSrc = q.imageUrl ? getDisplayImageUrl(q.imageUrl) : '';
+  const qImageHtml = qImgSrc ? `
+    <div style="margin-top:12px;text-align:center;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:10px;">
+      <img src="${escapeHtml(qImgSrc)}" alt="รูปประกอบโจทย์ข้อที่ ${safeQIdx + 1}"
+        onclick="openImageLightbox('${escapeHtml(qImgSrc)}')"
+        style="max-width:100%;max-height:240px;object-fit:contain;border-radius:8px;cursor:zoom-in;" />
+      <div style="font-size:0.74rem;color:#64748b;margin-top:4px;">🔍 คลิกรูปภาพเพื่อขยายขนาดเต็ม</div>
+    </div>
+  ` : '';
+
+  let choicesComparisonHtml = '';
+  if (q.type === 'MC') {
+    const optImgs = Array.isArray(q.optionImages) ? q.optionImages : [];
+    const expectedLetter = String(q.correctAnswer || 'A').trim().toUpperCase().charAt(0);
+    const chosenLetter = stuVal.toUpperCase().charAt(0);
+    choicesComparisonHtml = `
+      <div class="inspect-choice-list">
+        ${(q.options || []).map((optText, oIdx) => {
+          const letter = getChoiceLetter(oIdx);
+          const cleanText = stripChoicePrefix(optText);
+          const optImgSrc = optImgs[oIdx] ? getDisplayImageUrl(optImgs[oIdx]) : '';
+          const isExpected = letter === expectedLetter;
+          const isChosen = hasAnswered && letter === chosenLetter;
+          let cardCls = '';
+          let tagBadge = '';
+          if (isChosen && isExpected) {
+            cardCls = 'is-correct-choice';
+            tagBadge = `<span class="soc-code-pill" style="background:#16a34a;color:#fff;font-size:0.74rem;">✅ คำตอบที่พนักงานเลือก (ถูกต้อง)</span>`;
+          } else if (isChosen && !isExpected) {
+            cardCls = 'is-wrong-selected';
+            tagBadge = `<span class="soc-code-pill" style="background:#dc2626;color:#fff;font-size:0.74rem;">❌ คำตอบที่พนักงานเลือก (ผิด)</span>`;
+          } else if (isExpected) {
+            cardCls = 'is-correct-choice';
+            tagBadge = `<span class="soc-code-pill" style="background:#dcfce7;color:#166534;border:1px solid #86efac;font-size:0.74rem;">🎯 เฉลยที่ถูกต้อง</span>`;
+          }
+          return `
+            <div class="inspect-choice-card ${cardCls}">
+              <div class="inspect-choice-letter">${letter}</div>
+              <div style="flex:1;min-width:0;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <div style="font-size:0.95rem;font-weight:${isExpected || isChosen ? '700' : '500'};color:#0f172a;">
+                    ${cleanText ? escapeHtml(cleanText) : `<span style="color:#64748b;">ตัวเลือก ${letter}</span>`}
+                  </div>
+                  ${tagBadge}
+                </div>
+                ${optImgSrc ? `
+                  <div>
+                    <img src="${escapeHtml(optImgSrc)}" alt="รูปตัวเลือก ${letter}" class="inspect-choice-img"
+                      onclick="openImageLightbox('${escapeHtml(optImgSrc)}')" />
+                  </div>
+                ` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  } else if (q.type === 'TF') {
+    const tfList = [
+      { letter: 'T', value: 'True', label: 'True (ถูก)' },
+      { letter: 'F', value: 'False', label: 'False (ผิด)' }
+    ];
+    choicesComparisonHtml = `
+      <div class="inspect-choice-list">
+        ${tfList.map(item => {
+          const isExpected = String(q.correctAnswer || '').trim().toLowerCase() === item.value.toLowerCase();
+          const isChosen = hasAnswered && stuVal.toLowerCase() === item.value.toLowerCase();
+          let cardCls = '';
+          let tagBadge = '';
+          if (isChosen && isExpected) {
+            cardCls = 'is-correct-choice';
+            tagBadge = `<span class="soc-code-pill" style="background:#16a34a;color:#fff;font-size:0.74rem;">✅ คำตอบที่พนักงานเลือก (ถูกต้อง)</span>`;
+          } else if (isChosen && !isExpected) {
+            cardCls = 'is-wrong-selected';
+            tagBadge = `<span class="soc-code-pill" style="background:#dc2626;color:#fff;font-size:0.74rem;">❌ คำตอบที่พนักงานเลือก (ผิด)</span>`;
+          } else if (isExpected) {
+            cardCls = 'is-correct-choice';
+            tagBadge = `<span class="soc-code-pill" style="background:#dcfce7;color:#166534;border:1px solid #86efac;font-size:0.74rem;">🎯 เฉลยที่ถูกต้อง</span>`;
+          }
+          return `
+            <div class="inspect-choice-card ${cardCls}">
+              <div class="inspect-choice-letter">${item.letter}</div>
+              <div style="flex:1;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:0.95rem;font-weight:700;color:#0f172a;">${item.label}</span>
+                ${tagBadge}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  } else {
+    choicesComparisonHtml = `
+      <div class="inspect-choice-list">
+        <div class="inspect-choice-card ${!hasAnswered ? '' : (isCorrect ? 'is-correct-choice' : 'is-wrong-selected')}">
+          <div style="flex:1;">
+            <div style="font-size:0.8rem;font-weight:700;color:#64748b;margin-bottom:4px;">คำตอบของพนักงาน:</div>
+            <div style="font-size:1rem;font-weight:700;color:#0f172a;">${hasAnswered ? escapeHtml(stuVal) : '(ยังไม่ได้ตอบ)'}</div>
+          </div>
+        </div>
+        <div class="inspect-choice-card is-correct-choice">
+          <div style="flex:1;">
+            <div style="font-size:0.8rem;font-weight:700;color:#166534;margin-bottom:4px;">🎯 เฉลยที่ถูกต้อง:</div>
+            <div style="font-size:1rem;font-weight:700;color:#14532d;">${escapeHtml(String(q.correctAnswer || '-'))}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const wrongIndices = ds.questions
+    .map((_, idx) => idx)
+    .filter(idx => resp.answers && resp.answers[idx] && resp.answers[idx].value !== '' && !resp.answers[idx].isCorrect);
+
+  bodyEl.innerHTML = `
+    <div class="inspect-q-pills-strip">${pillsHtml}</div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="soc-code-pill" style="background:#1e40af;color:#fff;font-size:0.86rem;padding:4px 12px;">ข้อที่ ${safeQIdx + 1} / ${ds.questions.length}</span>
+        ${statusBannerHtml}
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        ${wrongIndices.length > 0 ? `<button type="button" class="btn-outline" style="padding:5px 10px;font-size:0.78rem;color:#b91c1c;border-color:#fca5a5;background:#fef2f2;" onclick="jumpNextWrongLiveAnswer()">✕ ข้อที่ผิดถัดไป (${wrongIndices.length})</button>` : ''}
+        <button type="button" class="btn-outline" style="padding:5px 11px;font-size:0.8rem;" onclick="navLiveAnswerInspectQuestion(-1)" ${safeQIdx <= 0 ? 'disabled' : ''}>◀ ข้อก่อนหน้า</button>
+        <button type="button" class="btn-primary-blue" style="padding:5px 12px;font-size:0.8rem;" onclick="navLiveAnswerInspectQuestion(1)" ${safeQIdx >= ds.questions.length - 1 ? 'disabled' : ''}>ข้อถัดไป ▶</button>
+      </div>
+    </div>
+
+    <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:12px;padding:14px 16px;margin-bottom:14px;">
+      <div style="font-size:0.78rem;font-weight:700;color:#0284c7;margin-bottom:4px;">โจทย์คำถามข้อที่ ${safeQIdx + 1}</div>
+      <div style="font-size:1.05rem;font-weight:700;color:#0f172a;line-height:1.55;white-space:pre-line;">${escapeHtml(q.text || '(ไม่มีข้อความโจทย์)')}</div>
+      ${qImageHtml}
+    </div>
+
+    ${choicesComparisonHtml}
+
+    ${q.explanation ? `
+      <div style="margin-top:14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:10px 14px;font-size:0.86rem;color:#1e3a8a;">
+        <b>💡 คำอธิบายเฉลย:</b> ${escapeHtml(q.explanation)}
+      </div>
+    ` : ''}
+  `;
+
+  openModal('liveAnswerDetailModal');
+}
+
+function jumpToLiveAnswerInspectQuestion(targetQIdx) {
+  openLiveAnswerInspectModal(liveInspectState.contextType, liveInspectState.respToken, targetQIdx);
+}
+
+function navLiveAnswerInspectQuestion(delta) {
+  openLiveAnswerInspectModal(liveInspectState.contextType, liveInspectState.respToken, liveInspectState.qIdx + delta);
+}
+
+function jumpNextWrongLiveAnswer() {
+  const ds = resolveInspectDataset(liveInspectState.contextType);
+  if (!ds) return;
+  let targetIdx = ds.responses.findIndex(r => String(r.id || '') === String(liveInspectState.respToken));
+  if (targetIdx === -1 && String(liveInspectState.respToken).startsWith('IDX_')) {
+    targetIdx = Number(String(liveInspectState.respToken).replace('IDX_', '')) || 0;
+  }
+  const resp = ds.responses[targetIdx];
+  if (!resp) return;
+  const wrongList = ds.questions
+    .map((_, idx) => idx)
+    .filter(idx => resp.answers && resp.answers[idx] && resp.answers[idx].value !== '' && !resp.answers[idx].isCorrect);
+  if (!wrongList.length) return;
+  const nextWrong = wrongList.find(idx => idx > liveInspectState.qIdx) ?? wrongList[0];
+  openLiveAnswerInspectModal(liveInspectState.contextType, liveInspectState.respToken, nextWrong);
+}
+
+function openLiveQuestionHeaderModal(contextType, qIdx) {
+  const ds = resolveInspectDataset(contextType);
+  if (!ds || !ds.questions.length) return;
+  const safeQIdx = Math.min(Math.max(0, Number(qIdx) || 0), ds.questions.length - 1);
+  const q = ds.questions[safeQIdx];
+
+  let answeredTotal = 0;
+  let correctTotal = 0;
+  const choiceCounts = {};
+  ds.responses.forEach(r => {
+    const a = r.answers ? r.answers[safeQIdx] : null;
+    if (a && a.value !== undefined && String(a.value) !== '') {
+      answeredTotal++;
+      if (a.isCorrect) correctTotal++;
+      const key = String(a.value).trim().toUpperCase();
+      choiceCounts[key] = (choiceCounts[key] || 0) + 1;
+    }
+  });
+  const accuracyPct = answeredTotal > 0 ? Math.round((correctTotal / answeredTotal) * 100) : 0;
+
+  const titleEl = document.getElementById('liveInspectModalTitle');
+  const subEl = document.getElementById('liveInspectModalSubtitle');
+  const bodyEl = document.getElementById('liveInspectModalBody');
+  if (!bodyEl) return;
+
+  if (titleEl) titleEl.textContent = `📋 โจทย์และสถิติคำตอบ ข้อที่ ${safeQIdx + 1} / ${ds.questions.length}`;
+  if (subEl) subEl.textContent = `${ds.title} • ตอบถูก ${correctTotal}/${answeredTotal} รอบ (${accuracyPct}%)`;
+
+  const qImgSrc = q.imageUrl ? getDisplayImageUrl(q.imageUrl) : '';
+  const optImgs = Array.isArray(q.optionImages) ? q.optionImages : [];
+
+  let optionsSummaryHtml = '';
+  if (q.type === 'MC') {
+    const exp = String(q.correctAnswer || 'A').trim().toUpperCase().charAt(0);
+    optionsSummaryHtml = `
+      <div class="inspect-choice-list">
+        ${(q.options || []).map((optText, oIdx) => {
+          const letter = getChoiceLetter(oIdx);
+          const cleanText = stripChoicePrefix(optText);
+          const optImgSrc = optImgs[oIdx] ? getDisplayImageUrl(optImgs[oIdx]) : '';
+          const isExpected = letter === exp;
+          const cnt = choiceCounts[letter] || 0;
+          return `
+            <div class="inspect-choice-card ${isExpected ? 'is-correct-choice' : ''}">
+              <div class="inspect-choice-letter">${letter}</div>
+              <div style="flex:1;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span style="font-weight:${isExpected ? '700' : '500'};color:#0f172a;">${cleanText ? escapeHtml(cleanText) : `ตัวเลือก ${letter}`}</span>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    ${isExpected ? `<span class="soc-code-pill" style="background:#16a34a;color:#fff;font-size:0.74rem;">🎯 เฉลยที่ถูกต้อง</span>` : ''}
+                    <span class="soc-code-pill" style="background:#e2e8f0;color:#1e293b;font-size:0.76rem;">เลือก ${cnt} คน</span>
+                  </div>
+                </div>
+                ${optImgSrc ? `<div><img src="${escapeHtml(optImgSrc)}" class="inspect-choice-img" onclick="openImageLightbox('${escapeHtml(optImgSrc)}')" /></div>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  } else {
+    optionsSummaryHtml = `
+      <div class="inspect-choice-card is-correct-choice">
+        <div>
+          <div style="font-size:0.8rem;font-weight:700;color:#166534;">🎯 เฉลยที่ถูกต้อง:</div>
+          <div style="font-size:1rem;font-weight:700;color:#14532d;margin-top:2px;">${escapeHtml(String(q.correctAnswer || '-'))}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  bodyEl.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+      <span class="soc-code-pill" style="background:#dcfce7;color:#166534;padding:5px 12px;">อัตราตอบถูกข้อนี้: ${accuracyPct}% (${correctTotal}/${answeredTotal})</span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn-outline" style="padding:5px 11px;font-size:0.8rem;" onclick="openLiveQuestionHeaderModal('${contextType}', ${safeQIdx - 1})" ${safeQIdx <= 0 ? 'disabled' : ''}>◀ ข้อก่อนหน้า</button>
+        <button type="button" class="btn-primary-blue" style="padding:5px 12px;font-size:0.8rem;" onclick="openLiveQuestionHeaderModal('${contextType}', ${safeQIdx + 1})" ${safeQIdx >= ds.questions.length - 1 ? 'disabled' : ''}>ข้อถัดไป ▶</button>
+      </div>
+    </div>
+    <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:12px;padding:14px 16px;margin-bottom:14px;">
+      <div style="font-size:0.78rem;font-weight:700;color:#0284c7;margin-bottom:4px;">โจทย์คำถามข้อที่ ${safeQIdx + 1}</div>
+      <div style="font-size:1.05rem;font-weight:700;color:#0f172a;line-height:1.55;white-space:pre-line;">${escapeHtml(q.text || '')}</div>
+      ${qImgSrc ? `<div style="margin-top:10px;text-align:center;"><img src="${escapeHtml(qImgSrc)}" onclick="openImageLightbox('${escapeHtml(qImgSrc)}')" style="max-width:100%;max-height:240px;object-fit:contain;border-radius:8px;cursor:zoom-in;" /></div>` : ''}
+    </div>
+    ${optionsSummaryHtml}
+  `;
+  openModal('liveAnswerDetailModal');
 }
 
 function teacherPaceMove(delta) {
@@ -4149,6 +4611,18 @@ function handleStudentRestrictionBlock(e) {
   }
 }
 
+function findActiveStudentResponseRow(session, stu) {
+  if (!session || !stu) return null;
+  if (stu.responseId) {
+    const byId = (appState.responses || []).find(r => r && String(r.id) === String(stu.responseId));
+    if (byId) return byId;
+  }
+  const matches = (appState.responses || []).filter(r =>
+    r && String(r.sessionId) === String(session.id) && r.studentId === stu.id
+  );
+  return matches.length > 0 ? matches[matches.length - 1] : null;
+}
+
 function handleStudentVisibilityChange() {
   if (!currentStudent.monitoringActive) return;
   const session = appState.activeSession;
@@ -4158,7 +4632,7 @@ function handleStudentVisibilityChange() {
     const ts = new Date().toLocaleTimeString('th-TH');
     if (!Array.isArray(currentStudent.monitoringLog)) currentStudent.monitoringLog = [];
     currentStudent.monitoringLog.push(`สลับหน้าจอออกเวลา ${ts}`);
-    const resp = appState.responses.find(r => r.sessionId === session.id && r.studentId === currentStudent.id);
+    const resp = findActiveStudentResponseRow(session, currentStudent);
     if (resp) {
       resp.tabSwitches = currentStudent.tabSwitches;
       resp.monitoringLog = currentStudent.monitoringLog;
@@ -4578,6 +5052,7 @@ function saveStudentLocalProgress(sessionId, stuObj, isCompleted = false) {
   try {
     const payload = {
       sessionId: String(sessionId),
+      responseId: stuObj.responseId || '',
       roomCode: stuObj.roomCode || '',
       studentId: stuObj.id,
       empId: stuObj.empId || '',
@@ -4720,6 +5195,9 @@ async function studentEnterRoom() {
   // ดึงประวัติคำตอบเดิม (รองรับกรณีเน็ตหลุด/ปิดหน้าจอแล้วกลับเข้ามาทำต่อด้วยรหัสพนักงานเดิม)
   const localProg = loadStudentLocalProgress(session.id, studentId);
   let cloudResp = null;
+  let cloudTotalAttempts = 0;
+  let cloudFirstAttemptPct = undefined;
+  let cloudAlreadyPassed = false;
   if (appSettings.gasWebAppUrl) {
     if (joinBtn) joinBtn.textContent = '⏳ กำลังตรวจสอบความคืบหน้าข้อสอบเดิม...';
     const progRes = await callGoogleScript({
@@ -4729,8 +5207,13 @@ async function studentEnterRoom() {
       student_id: studentId,
       emp_id: empId
     });
-    if (progRes && progRes.status === 'ok' && progRes.response) {
-      cloudResp = progRes.response;
+    if (progRes && progRes.status === 'ok') {
+      if (progRes.response) cloudResp = progRes.response;
+      cloudTotalAttempts = Number(progRes.totalAttempts || 0);
+      if (progRes.firstAttemptPercent !== undefined && progRes.firstAttemptPercent !== '') {
+        cloudFirstAttemptPct = Number(progRes.firstAttemptPercent);
+      }
+      cloudAlreadyPassed = Boolean(progRes.alreadyPassed);
     }
   }
 
@@ -4743,27 +5226,36 @@ async function studentEnterRoom() {
   appSettings.roomCode = room;
 
   const empNorm = empId ? empId.replace(/^0+/, '').toLowerCase() : '';
-  let existing = appState.responses.find(r => {
-    if (String(r.sessionId) !== String(session.id)) return false;
+  const matchesSameStudentInSession = (r) => {
+    if (!r || String(r.sessionId) !== String(session.id)) return false;
     if (r.studentId === studentId) return true;
     if (empNorm && String(r.studentName || '').toLowerCase().includes(empNorm)) return true;
     return false;
-  });
+  };
 
-  if (!existing && cloudResp) {
-    existing = Object.assign({}, cloudResp, {
+  if (cloudResp && cloudResp.id && !appState.responses.some(r => r && String(r.id) === String(cloudResp.id))) {
+    const importedCloud = Object.assign({}, cloudResp, {
       sessionId: session.id,
       roomCode: room,
       studentId: studentId,
       studentName: name,
       department: department || cloudResp.department || ''
     });
-    appState.responses.push(existing);
+    appState.responses.push(importedCloud);
+  }
+
+  let existingList = sortStudentResponsesAsc(appState.responses.filter(matchesSameStudentInSession));
+  let latestExisting = existingList.length > 0 ? existingList[existingList.length - 1] : null;
+  if (localProg?.responseId) {
+    const byLocalRespId = existingList.find(r => String(r.id) === String(localProg.responseId));
+    if (byLocalRespId && !byLocalRespId.completed) {
+      latestExisting = byLocalRespId;
+    }
   }
 
   const totalQ = (quiz.questions || []).length;
   const isPreviouslyCompleted = Boolean(
-    existing?.completed ||
+    latestExisting?.completed ||
     cloudResp?.completed ||
     localProg?.completed ||
     (cloudResp?.answers && totalQ > 0 && Object.keys(cloudResp.answers).length >= totalQ && cfg.deliveryMethod !== 'open_navigation')
@@ -4778,7 +5270,10 @@ async function studentEnterRoom() {
   let mergedAnswers = {};
   let isResumingInProgress = false;
   if (!isPreviouslyCompleted) {
-    const sources = [cloudResp?.answers, existing?.answers, localProg?.answers];
+    const sameSittingCloud = (!localProg?.responseId || !cloudResp?.id || String(localProg.responseId) === String(cloudResp.id))
+      ? cloudResp?.answers
+      : null;
+    const sources = [sameSittingCloud, latestExisting?.answers, localProg?.answers];
     sources.forEach(src => {
       if (src && typeof src === 'object') {
         Object.keys(src).forEach(k => {
@@ -4795,7 +5290,7 @@ async function studentEnterRoom() {
   }
 
   const teamName = (cfg.deliveryMethod === 'team_challenge' || session.activityType === 'team')
-    ? (document.getElementById('stuTeamSelect')?.value || localProg?.teamName || existing?.teamName || 'Blue Team')
+    ? (document.getElementById('stuTeamSelect')?.value || localProg?.teamName || latestExisting?.teamName || 'Blue Team')
     : '';
 
   const baseIndices = Array.from({ length: totalQ }, (_, i) => i);
@@ -4824,27 +5319,139 @@ async function studentEnterRoom() {
     startDisplayIdx = firstUnanswered !== -1 ? firstUnanswered : Math.max(0, totalQ - 1);
   }
 
-  const resolvedDept = department || localProg?.department || existing?.department || '';
-  const examStartedAt = (!isPreviouslyCompleted && (localProg?.startedAt || existing?.startedAt))
-    ? (localProg?.startedAt || existing?.startedAt)
+  const resolvedDept = department || localProg?.department || latestExisting?.department || '';
+  const examStartedAt = (!isPreviouslyCompleted && (localProg?.startedAt || latestExisting?.startedAt))
+    ? (localProg?.startedAt || latestExisting?.startedAt)
     : new Date().toISOString();
   stopStudentExamGuards();
 
+  if (!appState.studentAttemptHistory || typeof appState.studentAttemptHistory !== 'object') {
+    appState.studentAttemptHistory = {};
+  }
+  const histKey = `${quiz.id}__${studentId}`;
+  let prevHist = appState.studentAttemptHistory[histKey];
+  const quizPassCriteria = quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80;
+
+  if (!prevHist && (existingList.some(r => r.completed || Object.keys(r.answers || {}).length > 0) || cloudTotalAttempts > 0)) {
+    const answeredPrior = existingList.filter(r => r.completed || Object.keys(r.answers || {}).length > 0);
+    const priorScores = answeredPrior.map(r => Number(r.percent || 0));
+    const initPct = cloudFirstAttemptPct !== undefined
+      ? cloudFirstAttemptPct
+      : (priorScores.length > 0 ? priorScores[0] : Number(latestExisting?.percent || 0));
+    if (isPreviouslyCompleted) {
+      const completedCnt = Math.max(cloudTotalAttempts, priorScores.length, 1);
+      const passedHit = priorScores.find(s => s >= quizPassCriteria);
+      appState.studentAttemptHistory[histKey] = {
+        completedCount: completedCnt,
+        firstAttemptPercent: initPct,
+        passedPercent: passedHit !== undefined ? passedHit : (cloudAlreadyPassed ? initPct : ''),
+        attemptScores: priorScores.length > 0 ? priorScores : [initPct]
+      };
+      prevHist = appState.studentAttemptHistory[histKey];
+    }
+  }
+
+  let activeResp = null;
+  if (!latestExisting) {
+    const isRetake = Boolean(prevHist && prevHist.completedCount > 0);
+    const attemptCount = isRetake ? Math.max(prevHist.completedCount + 1, cloudTotalAttempts + 1) : Math.max(1, cloudTotalAttempts || 1);
+    const lockedFirstPct = isRetake ? prevHist.firstAttemptPercent : (cloudFirstAttemptPct !== undefined ? cloudFirstAttemptPct : 0);
+    const prevPassedPct = prevHist?.passedPercent !== undefined ? prevHist.passedPercent : '';
+    activeResp = {
+      id: 'RESP_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      sessionId: session.id,
+      roomCode: room,
+      studentId: studentId,
+      studentName: name,
+      department: resolvedDept,
+      teamName: teamName,
+      answers: JSON.parse(JSON.stringify(mergedAnswers)),
+      score: 0,
+      percent: 0,
+      firstAttemptPercent: lockedFirstPct,
+      passedPercent: prevPassedPct,
+      passCriteria: quizPassCriteria,
+      attemptCount: attemptCount,
+      isNewAttempt: attemptCount > 1,
+      tabSwitches: Math.max(Number(localProg?.tabSwitches || 0), 0),
+      monitoringLog: localProg?.monitoringLog || [],
+      startedAt: examStartedAt,
+      completed: false,
+      updatedAt: new Date().toISOString()
+    };
+    recalculateStudentScore(activeResp, quiz);
+    appState.responses.push(activeResp);
+    saveAppState();
+  } else if (isPreviouslyCompleted && !cfg.oneAttempt) {
+    // สอบแก้ตัวรอบใหม่: สร้างแถว Response ใหม่ต่อท้าย (ไม่เขียนทับรอบเก่า!) เพื่อให้หน้า Live Results แสดงชื่อเดิมแก้ตัวลงมาเรื่อยๆ จนกว่าจะสอบผ่าน
+    const answeredPrior = existingList.filter(r => r.completed || Object.keys(r.answers || {}).length > 0);
+    const h = appState.studentAttemptHistory[histKey] || {
+      completedCount: Math.max(1, answeredPrior.length, cloudTotalAttempts),
+      firstAttemptPercent: cloudFirstAttemptPct !== undefined ? cloudFirstAttemptPct : Number(answeredPrior[0]?.percent ?? latestExisting.percent ?? 0),
+      passedPercent: '',
+      attemptScores: answeredPrior.map(r => Number(r.percent || 0))
+    };
+    appState.studentAttemptHistory[histKey] = h;
+    const nextAttemptNum = Math.max((h.completedCount || 1) + 1, answeredPrior.length + 1, cloudTotalAttempts + 1);
+    activeResp = {
+      id: 'RESP_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      sessionId: session.id,
+      roomCode: room,
+      studentId: studentId,
+      studentName: name,
+      department: resolvedDept || latestExisting.department || '',
+      teamName: teamName || latestExisting.teamName || '',
+      answers: {},
+      score: 0,
+      percent: 0,
+      firstAttemptPercent: h.firstAttemptPercent,
+      passedPercent: h.passedPercent !== undefined ? h.passedPercent : '',
+      attemptScores: Array.isArray(h.attemptScores) ? h.attemptScores.slice() : [],
+      passCriteria: quizPassCriteria,
+      attemptCount: nextAttemptNum,
+      isNewAttempt: true,
+      tabSwitches: 0,
+      monitoringLog: [],
+      startedAt: new Date().toISOString(),
+      finishedAt: '',
+      elapsedMs: 0,
+      completed: false,
+      updatedAt: new Date().toISOString()
+    };
+    appState.responses.push(activeResp);
+    saveAppState();
+  } else {
+    // ทำต่อในรอบเดิมที่ยังไม่เสร็จ (Resume)
+    activeResp = latestExisting;
+    activeResp.studentId = studentId;
+    activeResp.studentName = name;
+    activeResp.department = resolvedDept || activeResp.department || '';
+    activeResp.teamName = teamName || activeResp.teamName || '';
+    if (isResumingInProgress) {
+      activeResp.answers = JSON.parse(JSON.stringify(mergedAnswers));
+      recalculateStudentScore(activeResp, quiz);
+      activeResp.completed = false;
+    }
+    activeResp.passCriteria = quizPassCriteria;
+    saveAppState();
+  }
+
   currentStudent = {
     id: studentId,
+    responseId: activeResp.id,
     empId: empId,
     name: name,
     department: resolvedDept,
     teamName: teamName,
     roomCode: room,
-    startedAt: examStartedAt,
-    currentIndex: startDisplayIdx,
+    startedAt: activeResp.startedAt || examStartedAt,
+    currentIndex: (isPreviouslyCompleted && !cfg.oneAttempt) ? 0 : startDisplayIdx,
     questionOrder: questionOrder,
     optionOrderMap: optionOrderMap,
     selectedOption: '',
-    answers: JSON.parse(JSON.stringify(mergedAnswers)),
-    tabSwitches: Math.max(Number(existing?.tabSwitches || 0), Number(localProg?.tabSwitches || 0)),
-    monitoringLog: (existing?.monitoringLog?.length ? existing.monitoringLog : localProg?.monitoringLog) || [],
+    answers: JSON.parse(JSON.stringify(activeResp.answers || {})),
+    tabSwitches: Number(activeResp.tabSwitches || 0),
+    monitoringLog: Array.isArray(activeResp.monitoringLog) ? activeResp.monitoringLog : [],
     timerInterval: null,
     remainingSeconds: isResumingInProgress ? Number(localProg?.remainingSeconds || 0) : 0,
     monitoringActive: true
@@ -4852,87 +5459,8 @@ async function studentEnterRoom() {
 
   document.getElementById('studentRoomBadge').textContent = 'ROOM: ' + room;
 
-  if (!appState.studentAttemptHistory || typeof appState.studentAttemptHistory !== 'object') {
-    appState.studentAttemptHistory = {};
-  }
-  const histKey = `${quiz.id}__${studentId}`;
-  const prevHist = appState.studentAttemptHistory[histKey];
-  const isRetake = Boolean(prevHist && prevHist.completedCount > 0);
-  const attemptCount = isRetake ? (prevHist.completedCount + 1) : 1;
-  const lockedFirstPct = isRetake ? prevHist.firstAttemptPercent : undefined;
-  const prevPassedPct = prevHist?.passedPercent !== undefined ? prevHist.passedPercent : '';
-  const quizPassCriteria = quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80;
-
-  if (!existing) {
-    existing = {
-      id: 'RESP_' + Date.now(),
-      sessionId: session.id,
-      roomCode: room,
-      studentId: currentStudent.id,
-      studentName: name,
-      department: resolvedDept,
-      teamName: teamName,
-      answers: JSON.parse(JSON.stringify(mergedAnswers)),
-      score: 0,
-      percent: 0,
-      firstAttemptPercent: lockedFirstPct !== undefined ? lockedFirstPct : 0,
-      passedPercent: prevPassedPct,
-      passCriteria: quizPassCriteria,
-      attemptCount: attemptCount,
-      tabSwitches: currentStudent.tabSwitches,
-      monitoringLog: currentStudent.monitoringLog,
-      startedAt: currentStudent.startedAt,
-      completed: false,
-      updatedAt: new Date().toISOString()
-    };
-    recalculateStudentScore(existing, quiz);
-    appState.responses.push(existing);
-    saveAppState();
-  } else {
-    existing.studentId = studentId;
-    existing.studentName = name;
-    existing.department = resolvedDept || existing.department || '';
-    existing.teamName = teamName || existing.teamName || '';
-    // หากพนักงานทำซ้ำใน session เดิม (และไม่ได้เปิด One Attempt) ให้นับเป็นรอบสอบใหม่และล็อกคะแนนสอบแรกไว้
-    if (isPreviouslyCompleted && !cfg.oneAttempt) {
-      if (!prevHist) {
-        const initPct = Number(existing.percent || 0);
-        appState.studentAttemptHistory[histKey] = {
-          completedCount: 1,
-          firstAttemptPercent: initPct,
-          passedPercent: (initPct >= quizPassCriteria) ? initPct : '',
-          attemptScores: [initPct]
-        };
-      }
-      const h = appState.studentAttemptHistory[histKey];
-      if (!Array.isArray(h.attemptScores)) {
-        h.attemptScores = [Number(h.firstAttemptPercent ?? existing.percent ?? 0)];
-      }
-      existing.id = 'RESP_' + Date.now();
-      existing.isNewAttempt = true;
-      existing.attemptCount = (h.completedCount || 1) + 1;
-      existing.firstAttemptPercent = h.firstAttemptPercent;
-      existing.passedPercent = h.passedPercent;
-      existing.attemptScores = h.attemptScores.slice();
-      existing.answers = {};
-      existing.score = 0;
-      existing.percent = 0;
-      existing.startedAt = currentStudent.startedAt;
-      existing.finishedAt = '';
-      existing.elapsedMs = 0;
-      existing.completed = false;
-      currentStudent.answers = {};
-      currentStudent.currentIndex = 0;
-    } else if (isResumingInProgress) {
-      existing.answers = JSON.parse(JSON.stringify(mergedAnswers));
-      recalculateStudentScore(existing, quiz);
-      existing.completed = false;
-    }
-    existing.passCriteria = quizPassCriteria;
-    saveAppState();
-  }
   saveStudentLocalProgress(session.id, currentStudent, false);
-  syncStudentResponseToGoogleSheet(existing, quiz);
+  syncStudentResponseToGoogleSheet(activeResp, quiz);
 
   // เปิดใช้งาน Time Limit / Activity Monitoring / Restrictions
   const timerBadge = document.getElementById('stuTimerBadge');
@@ -4958,6 +5486,20 @@ async function studentEnterRoom() {
   const firstOrigIdx = currentStudent.questionOrder[currentStudent.currentIndex] ?? 0;
   currentStudent.selectedOption = currentStudent.answers[firstOrigIdx]?.value || '';
 
+  const retakeBanner = document.getElementById('stuRestartRetakeBanner');
+  if (retakeBanner) {
+    if (isResumingInProgress && !cfg.oneAttempt) {
+      const answeredCount = Object.keys(currentStudent.answers).length;
+      retakeBanner.style.display = 'flex';
+      const txtEl = document.getElementById('stuRestartRetakeText');
+      if (txtEl) {
+        txtEl.textContent = `🔄 กำลังทำต่อจากข้อที่ค้างไว้ (ตอบแล้ว ${answeredCount}/${totalQ} ข้อ)`;
+      }
+    } else {
+      retakeBanner.style.display = 'none';
+    }
+  }
+
   document.getElementById('studentLoginStep').style.display = 'none';
   document.getElementById('studentDoneStep').style.display = 'none';
   document.getElementById('studentQuizStep').style.display = 'block';
@@ -4968,6 +5510,103 @@ async function studentEnterRoom() {
     const answeredCount = Object.keys(currentStudent.answers).length;
     showToast(`🔄 พบข้อมูลการทำข้อสอบเดิม (ตอบไปแล้ว ${answeredCount}/${totalQ} ข้อ) — ทำต่อจากข้อที่ ${currentStudent.currentIndex + 1} ได้เลย!`);
   }
+}
+
+function studentStartFreshRetakeNow() {
+  const session = appState.activeSession;
+  if (!session) return;
+  const cfg = session.settings || {};
+  if (cfg.oneAttempt) return showToast('ข้อสอบนี้กำหนดให้ทำได้เพียง 1 ครั้ง');
+  const quiz = appState.quizzes.find(q => q.id === session.quizId) || appState.quizzes[0];
+  if (!quiz) return;
+  if (!confirm('ต้องการส่ง/จบข้อสอบรอบที่ค้างอยู่นี้ แล้วเริ่มทำข้อสอบแก้ตัวรอบใหม่ตั้งแต่ข้อที่ 1 ใช่หรือไม่?')) return;
+
+  const passCriteria = quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80;
+  const prevResp = findActiveStudentResponseRow(session, currentStudent);
+  if (prevResp) {
+    prevResp.completed = true;
+    prevResp.finishedAt = new Date().toISOString();
+    recalculateStudentScore(prevResp, quiz);
+    syncStudentResponseToGoogleSheet(prevResp, quiz);
+  }
+
+  if (!appState.studentAttemptHistory || typeof appState.studentAttemptHistory !== 'object') {
+    appState.studentAttemptHistory = {};
+  }
+  const histKey = `${quiz.id}__${currentStudent.id}`;
+  const priorRows = (appState.responses || []).filter(r =>
+    r && String(r.sessionId) === String(session.id) && r.studentId === currentStudent.id && (r.completed || Object.keys(r.answers || {}).length > 0)
+  );
+  const priorScores = priorRows.map(r => Number(r.percent || 0));
+  const firstPct = priorScores.length > 0 ? priorScores[0] : 0;
+  const passedHit = priorScores.find(s => s >= passCriteria);
+  appState.studentAttemptHistory[histKey] = {
+    completedCount: Math.max(1, priorRows.length),
+    firstAttemptPercent: firstPct,
+    passedPercent: passedHit !== undefined ? passedHit : '',
+    attemptScores: priorScores.length > 0 ? priorScores : [firstPct]
+  };
+
+  const totalQ = (quiz.questions || []).length;
+  const baseIndices = Array.from({ length: totalQ }, (_, i) => i);
+  const newQOrder = (cfg.shuffle && cfg.deliveryMethod !== 'teacher_paced') ? shuffleArrayCopy(baseIndices) : baseIndices;
+  const newOptOrder = {};
+  if (cfg.shuffleAnswers) {
+    (quiz.questions || []).forEach((q, qIdx) => {
+      if (q.type === 'MC' && Array.isArray(q.options)) {
+        newOptOrder[qIdx] = shuffleArrayCopy(q.options.map((_, oi) => oi));
+      }
+    });
+  }
+
+  const nextAttemptNum = Math.max(2, priorRows.length + 1);
+  const newNow = new Date().toISOString();
+  const newResp = {
+    id: 'RESP_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+    sessionId: session.id,
+    roomCode: currentStudent.roomCode,
+    studentId: currentStudent.id,
+    studentName: currentStudent.name,
+    department: currentStudent.department || '',
+    teamName: currentStudent.teamName || '',
+    answers: {},
+    score: 0,
+    percent: 0,
+    firstAttemptPercent: firstPct,
+    passedPercent: passedHit !== undefined ? passedHit : '',
+    attemptScores: priorScores,
+    passCriteria: passCriteria,
+    attemptCount: nextAttemptNum,
+    isNewAttempt: true,
+    tabSwitches: 0,
+    monitoringLog: [],
+    startedAt: newNow,
+    finishedAt: '',
+    elapsedMs: 0,
+    completed: false,
+    updatedAt: newNow
+  };
+  appState.responses.push(newResp);
+
+  currentStudent.responseId = newResp.id;
+  currentStudent.startedAt = newNow;
+  currentStudent.currentIndex = 0;
+  currentStudent.questionOrder = newQOrder;
+  currentStudent.optionOrderMap = newOptOrder;
+  currentStudent.selectedOption = '';
+  currentStudent.answers = {};
+  if (cfg.timeLimitEnabled) {
+    startStudentTimer(cfg.timeLimitMinutes || 15, 0);
+  }
+
+  const retakeBanner = document.getElementById('stuRestartRetakeBanner');
+  if (retakeBanner) retakeBanner.style.display = 'none';
+
+  saveAppState();
+  saveStudentLocalProgress(session.id, currentStudent, false);
+  syncStudentResponseToGoogleSheet(newResp, quiz);
+  renderStudentCurrentQuestion();
+  showToast(`🔁 เริ่มทำข้อสอบแก้ตัว ครั้งที่ ${nextAttemptNum} ตั้งแต่ข้อที่ 1 แล้ว!`);
 }
 
 function renderStudentCurrentQuestion() {
@@ -5167,23 +5806,24 @@ function studentSubmitCurrentAnswer() {
   const isCorrect = checkAnswerCorrectness(q, val);
   currentStudent.answers[origQIdx] = { value: val, isCorrect: isCorrect };
 
-  let resp = appState.responses.find(r =>
-    String(r.sessionId) === String(session.id) && r.studentId === currentStudent.id
-  );
+  let resp = findActiveStudentResponseRow(session, currentStudent);
   if (!resp) {
     resp = {
-      id: 'RESP_' + Date.now(),
+      id: currentStudent.responseId || ('RESP_' + Date.now() + '_' + Math.floor(Math.random() * 1000)),
       sessionId: session.id,
       roomCode: currentStudent.roomCode,
       studentId: currentStudent.id,
       studentName: currentStudent.name,
+      department: currentStudent.department || '',
       teamName: currentStudent.teamName || '',
       answers: {},
       score: 0,
       percent: 0,
       tabSwitches: currentStudent.tabSwitches || 0,
-      monitoringLog: currentStudent.monitoringLog || []
+      monitoringLog: currentStudent.monitoringLog || [],
+      startedAt: currentStudent.startedAt || new Date().toISOString()
     };
+    currentStudent.responseId = resp.id;
     appState.responses.push(resp);
   }
   resp.answers = Object.assign({}, currentStudent.answers);
@@ -5192,9 +5832,14 @@ function studentSubmitCurrentAnswer() {
   recalculateStudentScore(resp, quiz);
   resp.updatedAt = new Date().toISOString();
 
+  const isAutoFinishingLastQuestion = (method !== 'open_navigation' && method !== 'teacher_paced' && (displayIdx + 1 >= quiz.questions.length));
+
   saveAppState();
   saveStudentLocalProgress(session.id, currentStudent, false);
-  syncStudentResponseToGoogleSheet(resp, quiz);
+  // หากเป็นข้อสุดท้ายที่จะเรียก finishStudentExam() ทันที ให้ส่งซิงก์ครั้งเดียวตอน completed=true เพื่อไม่ให้เกิด Race Condition เขียนทับกันบน Apps Script
+  if (!isAutoFinishingLastQuestion) {
+    syncStudentResponseToGoogleSheet(resp, quiz);
+  }
 
   if (cfg.instantFeedback && method !== 'open_navigation') {
     let shownAnswer = q.correctAnswer;
@@ -5249,10 +5894,9 @@ function finishStudentExam() {
   const cfg = session?.settings || {};
   const passCriteria = quiz?.passPercent !== undefined ? Number(quiz.passPercent) : 80;
 
-  let resp = appState.responses.find(r =>
-    session && String(r.sessionId) === String(session.id) && r.studentId === currentStudent.id
-  );
+  let resp = findActiveStudentResponseRow(session, currentStudent);
   if (resp) {
+    resp.answers = Object.assign({}, resp.answers || {}, currentStudent.answers || {});
     const finishIso = new Date().toISOString();
     const startMs = Date.parse(resp.startedAt || currentStudent.startedAt || '');
     const finishMs = Date.parse(finishIso);
@@ -5266,21 +5910,28 @@ function finishStudentExam() {
     recalculateStudentScore(resp, quiz);
     resp.passCriteria = passCriteria;
 
+    const retakeBanner = document.getElementById('stuRestartRetakeBanner');
+    if (retakeBanner) retakeBanner.style.display = 'none';
+
     if (!appState.studentAttemptHistory || typeof appState.studentAttemptHistory !== 'object') {
       appState.studentAttemptHistory = {};
     }
     const histKey = `${quiz?.id || 'Q'}__${currentStudent.id}`;
     const prevHist = appState.studentAttemptHistory[histKey];
     if (!prevHist) {
-      resp.attemptCount = 1;
-      resp.firstAttemptPercent = resp.percent;
+      resp.attemptCount = Math.max(1, Number(resp.attemptCount || 1));
+      resp.firstAttemptPercent = resp.firstAttemptPercent !== undefined && resp.attemptCount > 1
+        ? resp.firstAttemptPercent
+        : resp.percent;
       resp.passedPercent = resp.percent >= passCriteria ? resp.percent : '';
-      resp.attemptScores = [resp.percent];
+      resp.attemptScores = resp.attemptCount > 1 && resp.firstAttemptPercent !== resp.percent
+        ? [resp.firstAttemptPercent, resp.percent]
+        : [resp.percent];
       appState.studentAttemptHistory[histKey] = {
-        completedCount: 1,
-        firstAttemptPercent: resp.percent,
+        completedCount: resp.attemptScores.length,
+        firstAttemptPercent: resp.firstAttemptPercent,
         passedPercent: resp.passedPercent,
-        attemptScores: [resp.percent]
+        attemptScores: resp.attemptScores.slice()
       };
     } else {
       const prevScores = Array.isArray(prevHist.attemptScores) && prevHist.attemptScores.length > 0
@@ -5290,7 +5941,7 @@ function finishStudentExam() {
       if (!alreadyPassedBefore) {
         prevScores.push(resp.percent);
       }
-      resp.attemptCount = prevScores.length;
+      resp.attemptCount = Math.max(Number(resp.attemptCount || 1), prevScores.length);
       resp.firstAttemptPercent = prevHist.firstAttemptPercent;
       resp.passedPercent = alreadyPassedBefore
         ? (prevHist.passedPercent !== '' && prevHist.passedPercent !== undefined ? prevHist.passedPercent : prevScores.find(s => Number(s) >= passCriteria))
@@ -5372,7 +6023,39 @@ function recalculateStudentScore(resp, quiz) {
   resp.percent = Math.round((score / totalQ) * 100);
 }
 
-// ================= GOOGLE SHEETS SYNC =================
+function mergeRemoteSessionResponsesIntoState(remoteList, targetSessionId, clearedSet) {
+  if (!Array.isArray(remoteList) || !targetSessionId) return;
+  const sessStr = String(targetSessionId);
+  remoteList.forEach(remoteResp => {
+    if (!remoteResp || clearedSet.has(remoteResp.sessionId)) return;
+    if (String(remoteResp.sessionId) !== sessStr) return;
+
+    const remoteIdStr = String(remoteResp.id || '').trim();
+    let existingIdx = -1;
+    if (remoteIdStr) {
+      existingIdx = appState.responses.findIndex(localR =>
+        localR && String(localR.id || '').trim() === remoteIdStr
+      );
+    }
+    // Fallback เฉพาะแถวเก่าที่ไม่มี response_id
+    if (existingIdx === -1 && !remoteIdStr) {
+      existingIdx = appState.responses.findIndex(localR =>
+        localR && String(localR.sessionId) === sessStr && String(localR.studentId) === String(remoteResp.studentId || '')
+      );
+    }
+
+    if (existingIdx !== -1) {
+      const localR = appState.responses[existingIdx];
+      const localCnt = Object.keys(localR.answers || {}).length;
+      const remoteCnt = Object.keys(remoteResp.answers || {}).length;
+      if (remoteCnt > localCnt || (remoteCnt === localCnt && (remoteResp.completed || !localR.completed))) {
+        appState.responses[existingIdx] = remoteResp;
+      }
+    } else {
+      appState.responses.push(remoteResp);
+    }
+  });
+}
 const GAS_READ_GET_ACTIONS = new Set([
   'ping',
   'getSessionByRoom',
@@ -5549,19 +6232,7 @@ async function pullAllDataFromGoogleSheets(notify = false) {
       }
     }
     if (Array.isArray(data.responses) && appState.activeSession) {
-      const activeId = appState.activeSession.id;
-      data.responses.filter(r => r && r.sessionId === activeId && !clearedSet.has(r.sessionId)).forEach(remoteResp => {
-        const existingIdx = appState.responses.findIndex(localR =>
-          String(localR.studentId) === String(remoteResp.studentId) && String(localR.sessionId) === String(activeId)
-        );
-        if (existingIdx !== -1) {
-          const localCnt = Object.keys(appState.responses[existingIdx].answers || {}).length;
-          const remoteCnt = Object.keys(remoteResp.answers || {}).length;
-          if (remoteCnt >= localCnt) appState.responses[existingIdx] = remoteResp;
-        } else {
-          appState.responses.push(remoteResp);
-        }
-      });
+      mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
     }
     saveAppState(false);
     renderQuizLibrary();
@@ -5606,44 +6277,58 @@ async function syncQuizToGoogleSheet(quiz) {
   return await callGoogleScript({ action: 'saveQuiz', quiz: cleanPayload });
 }
 
-async function syncStudentResponseToGoogleSheet(resp, quiz) {
-  if (!appSettings.gasWebAppUrl) return;
+let studentSyncQueuePromise = Promise.resolve();
+
+function syncStudentResponseToGoogleSheet(resp, quiz) {
+  if (!appSettings.gasWebAppUrl || !resp || !quiz) return Promise.resolve();
   const passPercent = quiz?.passPercent !== undefined ? Number(quiz.passPercent) : 80;
+  const answersClone = JSON.parse(JSON.stringify(resp.answers || {}));
   const orderedLabels = (quiz.questions || []).map((q, idx) => {
-    const a = resp.answers?.[idx];
+    const a = answersClone?.[idx];
     if (!a) return '-';
     return `${a.isCorrect ? '✓' : '✕'} ${a.value}`;
   });
-  const hasAnsweredAny = Object.keys(resp.answers || {}).some(k => resp.answers[k] && String(resp.answers[k].value ?? '').trim() !== '');
+  const hasAnsweredAny = Object.keys(answersClone).some(k => answersClone[k] && String(answersClone[k].value ?? '').trim() !== '');
   const sendIsNewAttempt = Boolean(resp.isNewAttempt && hasAnsweredAny);
   if (sendIsNewAttempt) {
     resp.isNewAttempt = false;
   }
-  const syncRes = await callGoogleScript({
-    action: 'submitAnswer',
-    payload: Object.assign({}, resp, {
-      isNewAttempt: sendIsNewAttempt,
-      quizId: quiz.id,
-      quizTitle: quiz.title,
-      passPercent: passPercent,
-      firstAttemptPercent: resp.firstAttemptPercent !== undefined ? resp.firstAttemptPercent : resp.percent,
-      passedPercent: resp.passedPercent !== undefined ? resp.passedPercent : (resp.percent >= passPercent ? resp.percent : ''),
-      attemptCount: resp.attemptCount || 1,
-      orderedAnswerLabels: orderedLabels
-    })
+  const payloadSnapshot = Object.assign({}, resp, {
+    answers: answersClone,
+    isNewAttempt: sendIsNewAttempt,
+    quizId: quiz.id,
+    quizTitle: quiz.title,
+    passPercent: passPercent,
+    firstAttemptPercent: resp.firstAttemptPercent !== undefined ? resp.firstAttemptPercent : resp.percent,
+    passedPercent: resp.passedPercent !== undefined ? resp.passedPercent : (resp.percent >= passPercent ? resp.percent : ''),
+    attemptCount: resp.attemptCount || 1,
+    orderedAnswerLabels: orderedLabels
   });
-  if (syncRes && syncRes.status === 'ok') {
-    if (Array.isArray(syncRes.attemptScores) && syncRes.attemptScores.length > 0) {
-      resp.attemptScores = syncRes.attemptScores
-        .map(s => parseFloat(String(s).replace('%', '')))
-        .filter(n => !isNaN(n));
-      if (resp.attemptScores.length > 0) {
-        resp.firstAttemptPercent = resp.attemptScores[0];
-        resp.attemptCount = resp.attemptScores.length;
+
+  // เรียงคิวส่งตามลำดับ (FIFO) เพื่อป้องกันคำตอบข้อที่ 39 กับข้อที่ 40 (completed=true) วิ่งแซงกันบน Google Apps Script
+  studentSyncQueuePromise = studentSyncQueuePromise.then(async () => {
+    const syncRes = await callGoogleScript({
+      action: 'submitAnswer',
+      payload: payloadSnapshot
+    });
+    if (syncRes && syncRes.status === 'ok') {
+      const liveTarget = (appState.responses || []).find(r => r && String(r.id) === String(resp.id)) || resp;
+      if (Array.isArray(syncRes.attemptScores) && syncRes.attemptScores.length > 0) {
+        liveTarget.attemptScores = syncRes.attemptScores
+          .map(s => parseFloat(String(s).replace('%', '')))
+          .filter(n => !isNaN(n));
+        if (liveTarget.attemptScores.length > 0) {
+          liveTarget.firstAttemptPercent = liveTarget.attemptScores[0];
+          liveTarget.attemptCount = Math.max(Number(liveTarget.attemptCount || 1), liveTarget.attemptScores.length);
+        }
+        saveAppState(false);
       }
-      saveAppState(false);
     }
-  }
+  }).catch(err => {
+    console.warn('Queue sync error:', err);
+  });
+
+  return studentSyncQueuePromise;
 }
 
 async function manualSyncFromGoogleSheet() {
@@ -5698,26 +6383,12 @@ async function pollLiveFromGoogleSheet(notify = false) {
       }
     }
     if (Array.isArray(data.responses) && appState.activeSession && !clearedSet.has(appState.activeSession.id)) {
-      const curSessId = String(appState.activeSession.id);
-      data.responses.forEach(remoteResp => {
-        if (!remoteResp || clearedSet.has(remoteResp.sessionId)) return;
-        if (String(remoteResp.sessionId) !== curSessId) return;
-        const rStuId = String(remoteResp.studentId || '');
-        const existingIdx = appState.responses.findIndex(localR =>
-          String(localR.studentId) === rStuId && String(localR.sessionId) === curSessId
-        );
-        if (existingIdx !== -1) {
-          const localAnsCount = Object.keys(appState.responses[existingIdx].answers || {}).length;
-          const remoteAnsCount = Object.keys(remoteResp.answers || {}).length;
-          if (remoteAnsCount >= localAnsCount) {
-            appState.responses[existingIdx] = remoteResp;
-          }
-        } else {
-          appState.responses.push(remoteResp);
-        }
-      });
+      mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
     }
     saveAppState(false);
+    if (!isStudentViewOpen && document.getElementById('view-live')?.classList.contains('active')) {
+      renderLiveResultsTable();
+    }
     syncStudentTeacherPacedIfActive();
     if (notify) showToast('✅ ซิงค์รายชื่อผู้เข้าสอบและผลคะแนนจาก Google Sheets เรียบร้อยแล้ว!');
   }
@@ -5929,15 +6600,26 @@ function openReportDetail(reportId) {
 
   const resps = sortStudentResponsesAsc(report.responses || []);
   report.responses = resps;
-  const stuCount = resps.length;
-  document.getElementById('reportStatStudents').textContent = `${stuCount} ${stuCount === 1 ? 'student' : 'students'}`;
+  const bestByEmp = new Map();
+  resps.forEach(r => {
+    const k = getResponseEmployeeKey(r);
+    if (!bestByEmp.has(k) || Number(r.percent || 0) >= Number(bestByEmp.get(k).percent || 0)) {
+      bestByEmp.set(k, r);
+    }
+  });
+  const uniqueResps = Array.from(bestByEmp.values());
+  const stuCount = uniqueResps.length;
+  const totalAttemptsCount = resps.length;
+  document.getElementById('reportStatStudents').textContent = totalAttemptsCount > stuCount
+    ? `${stuCount} คน (${totalAttemptsCount} รอบ)`
+    : `${stuCount} ${stuCount === 1 ? 'student' : 'students'}`;
   document.getElementById('reportStatRoomLabel').textContent = `Room: ${report.roomCode}`;
 
-  const avg = stuCount > 0 ? Math.round(resps.reduce((s, r) => s + Number(r.percent || 0), 0) / stuCount) : 0;
+  const avg = stuCount > 0 ? Math.round(uniqueResps.reduce((s, r) => s + Number(r.percent || 0), 0) / stuCount) : 0;
   document.getElementById('reportStatAvgScore').textContent = `${avg}%`;
 
   const threshold = Number(report.passRateThreshold || 80);
-  const passedCount = resps.filter(r => Number(r.percent || 0) >= threshold).length;
+  const passedCount = uniqueResps.filter(r => Number(r.percent || 0) >= threshold).length;
   const passPct = stuCount > 0 ? Math.round((passedCount / stuCount) * 100) : 0;
   document.getElementById('reportStatPassValue').textContent = stuCount > 0 ? `${passPct}% Passed (${passedCount}/${stuCount})` : 'Pass Rate';
   document.getElementById('reportPassRateLink').textContent = `เกณฑ์ผ่าน ≥ ${threshold}% (Set)`;
@@ -5983,7 +6665,14 @@ function renderReportDetailMatrix() {
     document.getElementById('reportTableBody'),
     report.questions || [],
     report.responses || [],
-    { showNames, showResponses, showResults, showMonitoringBadge: true }
+    {
+      showNames,
+      showResponses,
+      showResults,
+      showMonitoringBadge: true,
+      contextType: 'report',
+      passCriteria: Number(report.passRateThreshold ?? 80)
+    }
   );
 }
 
