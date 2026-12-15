@@ -4896,18 +4896,24 @@ async function studentEnterRoom() {
     // หากพนักงานทำซ้ำใน session เดิม (และไม่ได้เปิด One Attempt) ให้นับเป็นรอบสอบใหม่และล็อกคะแนนสอบแรกไว้
     if (isPreviouslyCompleted && !cfg.oneAttempt) {
       if (!prevHist) {
+        const initPct = Number(existing.percent || 0);
         appState.studentAttemptHistory[histKey] = {
           completedCount: 1,
-          firstAttemptPercent: existing.percent || 0,
-          passedPercent: (existing.percent >= quizPassCriteria) ? existing.percent : ''
+          firstAttemptPercent: initPct,
+          passedPercent: (initPct >= quizPassCriteria) ? initPct : '',
+          attemptScores: [initPct]
         };
       }
       const h = appState.studentAttemptHistory[histKey];
+      if (!Array.isArray(h.attemptScores)) {
+        h.attemptScores = [Number(h.firstAttemptPercent ?? existing.percent ?? 0)];
+      }
       existing.id = 'RESP_' + Date.now();
       existing.isNewAttempt = true;
       existing.attemptCount = (h.completedCount || 1) + 1;
       existing.firstAttemptPercent = h.firstAttemptPercent;
       existing.passedPercent = h.passedPercent;
+      existing.attemptScores = h.attemptScores.slice();
       existing.answers = {};
       existing.score = 0;
       existing.percent = 0;
@@ -5269,19 +5275,32 @@ function finishStudentExam() {
       resp.attemptCount = 1;
       resp.firstAttemptPercent = resp.percent;
       resp.passedPercent = resp.percent >= passCriteria ? resp.percent : '';
+      resp.attemptScores = [resp.percent];
       appState.studentAttemptHistory[histKey] = {
         completedCount: 1,
         firstAttemptPercent: resp.percent,
-        passedPercent: resp.passedPercent
+        passedPercent: resp.passedPercent,
+        attemptScores: [resp.percent]
       };
     } else {
-      resp.attemptCount = (prevHist.completedCount || 1) + 1;
+      const prevScores = Array.isArray(prevHist.attemptScores) && prevHist.attemptScores.length > 0
+        ? prevHist.attemptScores.slice()
+        : [Number(prevHist.firstAttemptPercent ?? 0)];
+      const alreadyPassedBefore = prevScores.some(s => Number(s) >= passCriteria);
+      if (!alreadyPassedBefore) {
+        prevScores.push(resp.percent);
+      }
+      resp.attemptCount = prevScores.length;
       resp.firstAttemptPercent = prevHist.firstAttemptPercent;
-      resp.passedPercent = resp.percent >= passCriteria ? resp.percent : (prevHist.passedPercent || '');
+      resp.passedPercent = alreadyPassedBefore
+        ? (prevHist.passedPercent !== '' && prevHist.passedPercent !== undefined ? prevHist.passedPercent : prevScores.find(s => Number(s) >= passCriteria))
+        : (resp.percent >= passCriteria ? resp.percent : '');
+      resp.attemptScores = prevScores;
       appState.studentAttemptHistory[histKey] = {
-        completedCount: resp.attemptCount,
+        completedCount: prevScores.length,
         firstAttemptPercent: prevHist.firstAttemptPercent,
-        passedPercent: resp.passedPercent
+        passedPercent: resp.passedPercent,
+        attemptScores: prevScores
       };
     }
     resp.passStatus = (resp.percent >= passCriteria || resp.passedPercent !== '') ? 'ผ่าน (PASS)' : 'ไม่ผ่าน (FAIL)';
@@ -5595,9 +5614,15 @@ async function syncStudentResponseToGoogleSheet(resp, quiz) {
     if (!a) return '-';
     return `${a.isCorrect ? '✓' : '✕'} ${a.value}`;
   });
-  await callGoogleScript({
+  const hasAnsweredAny = Object.keys(resp.answers || {}).some(k => resp.answers[k] && String(resp.answers[k].value ?? '').trim() !== '');
+  const sendIsNewAttempt = Boolean(resp.isNewAttempt && hasAnsweredAny);
+  if (sendIsNewAttempt) {
+    resp.isNewAttempt = false;
+  }
+  const syncRes = await callGoogleScript({
     action: 'submitAnswer',
     payload: Object.assign({}, resp, {
+      isNewAttempt: sendIsNewAttempt,
       quizId: quiz.id,
       quizTitle: quiz.title,
       passPercent: passPercent,
@@ -5607,6 +5632,18 @@ async function syncStudentResponseToGoogleSheet(resp, quiz) {
       orderedAnswerLabels: orderedLabels
     })
   });
+  if (syncRes && syncRes.status === 'ok') {
+    if (Array.isArray(syncRes.attemptScores) && syncRes.attemptScores.length > 0) {
+      resp.attemptScores = syncRes.attemptScores
+        .map(s => parseFloat(String(s).replace('%', '')))
+        .filter(n => !isNaN(n));
+      if (resp.attemptScores.length > 0) {
+        resp.firstAttemptPercent = resp.attemptScores[0];
+        resp.attemptCount = resp.attemptScores.length;
+      }
+      saveAppState(false);
+    }
+  }
 }
 
 async function manualSyncFromGoogleSheet() {
@@ -6075,6 +6112,47 @@ function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
   ]);
   aoa.push([]);
 
+  // ยุบให้ 1 พนักงานมี 1 แถวเดียว (ไม่ซ้ำชื่อ) และหาจำนวนครั้งที่สอบซ้ำสูงสุดเพื่อแทรกคอลัมน์ ครั้งที่ 2 (%), ครั้งที่ 3 (%) ถัดจาก คะแนนสอบแรกคิดเป็น %
+  const dedupMap = new Map();
+  responses.forEach(r => {
+    if (!r) return;
+    const empMatch = String(r.studentName || '').trim().match(/^0*(\d+)/) || String(r.studentId || '').trim().match(/(\d+)/);
+    const key = empMatch ? ('EMP:' + empMatch[1]) : ('NAME:' + String(r.studentName || '').trim().toLowerCase());
+    if (!dedupMap.has(key)) {
+      const initFirst = r.firstAttemptPercent !== undefined && r.firstAttemptPercent !== '' ? Number(r.firstAttemptPercent) : Number(r.percent || 0);
+      const scores = Array.isArray(r.attemptScores) && r.attemptScores.length > 0 ? r.attemptScores.slice() : [initFirst];
+      if (scores.length === 1 && Number(r.percent || 0) !== initFirst && (Number(r.attemptCount || 1) > 1)) {
+        scores.push(Number(r.percent || 0));
+      }
+      dedupMap.set(key, Object.assign({}, r, { _mergedAttempts: scores }));
+    } else {
+      const prev = dedupMap.get(key);
+      const curPct = Number(r.percent || 0);
+      const alreadyPassed = prev._mergedAttempts.some(s => Number(s) >= passCriteria);
+      if (!alreadyPassed && curPct !== prev._mergedAttempts[prev._mergedAttempts.length - 1]) {
+        prev._mergedAttempts.push(curPct);
+      }
+      if (Array.isArray(r.attemptScores) && r.attemptScores.length > prev._mergedAttempts.length) {
+        prev._mergedAttempts = r.attemptScores.slice();
+      }
+      if (curPct >= passCriteria || !alreadyPassed) {
+        const keepAttempts = prev._mergedAttempts;
+        Object.assign(prev, r, { _mergedAttempts: keepAttempts });
+      }
+    }
+  });
+  const uniqueResponses = Array.from(dedupMap.values());
+  let maxAttemptsInReport = 1;
+  uniqueResponses.forEach(r => {
+    if (r._mergedAttempts && r._mergedAttempts.length > maxAttemptsInReport) {
+      maxAttemptsInReport = r._mergedAttempts.length;
+    }
+  });
+  const extraRetryHeaders = [];
+  for (let k = 2; k <= maxAttemptsInReport; k++) {
+    extraRetryHeaders.push(`ครั้งที่ ${k} (%)`);
+  }
+
   // Row 4: Full untruncated headers
   const headerRow = [
     'ลำดับ (No.)',
@@ -6084,6 +6162,7 @@ function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
     'คิดเป็น % (Score %)',
     'เกณฑ์ผ่าน (%)',
     'คะแนนสอบแรกคิดเป็น %',
+    ...extraRetryHeaders,
     'คะแนนที่สอบผ่านคิดเป็น %',
     'ผลการประเมิน',
     ...questions.map((q, idx) => `${idx + 1}. ${String(q.text || '')}`)
@@ -6099,20 +6178,27 @@ function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
     '100%',
     `${passCriteria}%`,
     '100%',
+    ...extraRetryHeaders.map(() => '-'),
     '100%',
     'ผ่าน (PASS)',
     ...questions.map(q => includeMcContent ? getOptionFullText(q, q.correctAnswer) : String(q.correctAnswer || ''))
   ];
   aoa.push(keyRow);
 
-  // Student Rows
-  responses.forEach((r, idx) => {
+  // Student Rows (1 พนักงาน = 1 แถวเดียว)
+  uniqueResponses.forEach((r, idx) => {
     const pct = Number(r.percent || 0);
-    const firstPct = r.firstAttemptPercent !== undefined && r.firstAttemptPercent !== '' ? Number(r.firstAttemptPercent) : pct;
-    const isPassed = pct >= passCriteria || (r.passedPercent !== '' && r.passedPercent !== undefined && r.passedPercent !== 'ยังไม่ผ่าน');
-    const passedLabel = pct >= passCriteria
-      ? `${pct}%`
-      : (r.passedPercent !== '' && r.passedPercent !== undefined && r.passedPercent !== 'ยังไม่ผ่าน' ? `${r.passedPercent}%` : 'ยังไม่ผ่าน');
+    const attList = Array.isArray(r._mergedAttempts) && r._mergedAttempts.length > 0 ? r._mergedAttempts : [pct];
+    const firstPct = attList[0] !== undefined ? Number(attList[0]) : pct;
+    const passedHit = attList.find(s => Number(s) >= passCriteria);
+    const isPassed = passedHit !== undefined || pct >= passCriteria || (r.passedPercent !== '' && r.passedPercent !== undefined && r.passedPercent !== 'ยังไม่ผ่าน');
+    const passedLabel = passedHit !== undefined
+      ? `${passedHit}%`
+      : (pct >= passCriteria ? `${pct}%` : (r.passedPercent !== '' && r.passedPercent !== undefined && r.passedPercent !== 'ยังไม่ผ่าน' ? `${r.passedPercent}%` : 'ยังไม่ผ่าน'));
+    const extraRetryCells = [];
+    for (let k = 2; k <= maxAttemptsInReport; k++) {
+      extraRetryCells.push(attList[k - 1] !== undefined ? `${attList[k - 1]}%` : '-');
+    }
 
     const stuRow = [
       idx + 1,
@@ -6122,6 +6208,7 @@ function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
       `${pct}%`,
       `${passCriteria}%`,
       `${firstPct}%`,
+      ...extraRetryCells,
       passedLabel,
       isPassed ? 'ผ่าน (PASS)' : 'ไม่ผ่าน (FAIL)',
       ...questions.map((q, qIdx) => {
@@ -6135,21 +6222,25 @@ function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
   });
 
   // Class Total Row
-  const passedTotalCount = responses.filter(r => Number(r.percent || 0) >= passCriteria).length;
+  const passedTotalCount = uniqueResponses.filter(r => {
+    const attList = Array.isArray(r._mergedAttempts) ? r._mergedAttempts : [Number(r.percent || 0)];
+    return attList.some(s => Number(s) >= passCriteria) || Number(r.percent || 0) >= passCriteria;
+  }).length;
   const totalRow = [
     '',
     'Class Total',
-    `${responses.length} students`,
-    responses.length > 0 ? `${(responses.reduce((s, r) => s + Number(r.score || 0), 0) / responses.length).toFixed(1)}/${totalQ}` : `0/${totalQ}`,
+    `${uniqueResponses.length} students`,
+    uniqueResponses.length > 0 ? `${(uniqueResponses.reduce((s, r) => s + Number(r.score || 0), 0) / uniqueResponses.length).toFixed(1)}/${totalQ}` : `0/${totalQ}`,
     `${avgPct}%`,
     `${passCriteria}%`,
     '',
-    responses.length > 0 ? `ผ่าน ${passedTotalCount}/${responses.length} คน` : '-',
-    responses.length > 0 ? `${Math.round((passedTotalCount / responses.length) * 100)}%` : '0%',
+    ...extraRetryHeaders.map(() => ''),
+    uniqueResponses.length > 0 ? `ผ่าน ${passedTotalCount}/${uniqueResponses.length} คน` : '-',
+    uniqueResponses.length > 0 ? `${Math.round((passedTotalCount / uniqueResponses.length) * 100)}%` : '0%',
     ...questions.map((q, qIdx) => {
-      if (responses.length === 0) return '0%';
-      const cCount = responses.filter(r => r.answers?.[qIdx]?.isCorrect).length;
-      return `${Math.round((cCount / responses.length) * 100)}%`;
+      if (uniqueResponses.length === 0) return '0%';
+      const cCount = uniqueResponses.filter(r => r.answers?.[qIdx]?.isCorrect).length;
+      return `${Math.round((cCount / uniqueResponses.length) * 100)}%`;
     })
   ];
   aoa.push(totalRow);
@@ -6163,6 +6254,7 @@ function buildCompleteResultsExcelWorkbook(report, includeMcContent = true) {
     { wch: 14 },
     { wch: 14 },
     { wch: 22 },
+    ...extraRetryHeaders.map(() => ({ wch: 16 })),
     { wch: 24 },
     { wch: 16 },
     ...questions.map(q => ({ wch: Math.min(60, Math.max(24, String(q.text || '').length * 0.7)) }))
