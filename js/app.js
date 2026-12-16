@@ -989,12 +989,23 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // ซิงค์ข้อมูลกับ Google Sheets อัตโนมัติทุก 3.5 วินาที
+  // ซิงค์ข้อมูลสดกับ Google Sheets ความเร็วสูงทุก 1.5 วินาที (และซิงก์ทันทีเมื่อสลับกลับมาดูหน้าจอ)
   setInterval(() => {
-    if (appSettings.gasWebAppUrl) {
+    if (appSettings.gasWebAppUrl && !document.hidden) {
       pollLiveFromGoogleSheet();
     }
-  }, 3500);
+  }, 1500);
+
+  window.addEventListener('focus', () => {
+    if (appSettings.gasWebAppUrl && document.getElementById('view-live')?.classList.contains('active')) {
+      pollLiveFromGoogleSheet();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && appSettings.gasWebAppUrl && document.getElementById('view-live')?.classList.contains('active')) {
+      pollLiveFromGoogleSheet();
+    }
+  });
 });
 
 // ================= URL EMBEDDED QUIZ COMPRESSION (100% CROSS-DEVICE GUARANTEE) =================
@@ -1324,10 +1335,6 @@ function loadSettings() {
   document.getElementById('settingGasWebAppUrl').value = appSettings.gasWebAppUrl;
   document.getElementById('settingGeminiKey').value = appSettings.geminiApiKey || '';
   updateDbStatusIndicator();
-
-  if (appSettings.gasWebAppUrl) {
-    callGoogleScript({ action: 'ping' });
-  }
 }
 
 function saveAppSettings() {
@@ -3924,7 +3931,7 @@ function renderMatrixIntoElements(thead, tbody, questions, responses, opts = {})
     const seqInList = (empRowRunningIdx.get(empKey) || 0) + 1;
     empRowRunningIdx.set(empKey, seqInList);
     const totalRowsForEmp = empRowTotals.get(empKey) || 1;
-    const attNum = Math.max(seqInList, totalRowsForEmp > 1 ? seqInList : Number(resp.attemptCount || 1));
+    const attNum = totalRowsForEmp > 1 ? seqInList : Math.max(1, Number(resp.attemptCount || 1));
 
     const displayName = showNames ? escapeHtml(resp.studentName) : `Examinee #${rIdx + 1}`;
     const pctNum = Number(resp.percent || 0);
@@ -4719,20 +4726,38 @@ async function syncStudentRoomSessionFromCloud(roomCode) {
   studentRoomSyncInFlight = true;
   updateStudentDetectedQuizBanner();
   try {
-    const data = await callGoogleScript({
+    // หากเครื่องผู้เข้าสอบมีชุดข้อสอบของห้องนี้พร้อมรูปครบอยู่แล้ว (เช่น จากลิงก์ &exam= หรือเพิ่งทำรอบที่ 1 เสร็จแล้วกดเข้าทำรอบแก้ตัวที่ 2) ให้ส่ง known_quiz_id เพื่อไม่ดึงรูปซ้ำให้เสียเวลา!
+    let knownQuizId = '';
+    const existingSess = (appState.activeSession && String(appState.activeSession.roomCode || '').trim().toUpperCase() === code)
+      ? appState.activeSession
+      : (appState.activeSessionsByRoom?.[code] || null);
+    if (existingSess && existingSess.quizId) {
+      const cachedQuiz = (appState.quizzes || []).find(q => String(q.id) === String(existingSess.quizId));
+      if (cachedQuiz && Array.isArray(cachedQuiz.questions) && cachedQuiz.questions.length > 0) {
+        knownQuizId = String(cachedQuiz.id);
+      }
+    }
+
+    const reqPayload = {
       action: 'getSessionByRoom',
       room_code: code
-    });
+    };
+    if (knownQuizId) reqPayload.known_quiz_id = knownQuizId;
+
+    const data = await callGoogleScript(reqPayload);
     if (data && data.status === 'ok' && data.session) {
       let resolvedQuiz = data.quiz || null;
-      // Fallback: หาก getSessionByRoom ยังไม่เจอ quiz ให้ค้นหาจาก getAllData ด้วย quizId หรือชื่อข้อสอบ
+      if (!resolvedQuiz && data.quizAlreadyKnown && knownQuizId) {
+        resolvedQuiz = (appState.quizzes || []).find(q => String(q.id) === knownQuizId) || null;
+      }
+      // Fallback: หาก getSessionByRoom ยังไม่เจอ quiz ให้ค้นหาจากเครื่องหรือดึงเฉพาะชุดข้อสอบนั้น
       if (!resolvedQuiz) {
-        const allData = await callGoogleScript({ action: 'getAllData' });
-        if (allData && allData.status === 'ok' && Array.isArray(allData.quizzes)) {
-          const targetTitle = String(data.session.quizTitle || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').toLowerCase();
-          resolvedQuiz = allData.quizzes.find(q => String(q.id) === String(data.session.quizId))
-            || (targetTitle ? allData.quizzes.find(q => String(q.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').toLowerCase() === targetTitle) : null)
-            || null;
+        resolvedQuiz = (appState.quizzes || []).find(q => String(q.id) === String(data.session.quizId)) || null;
+      }
+      if (!resolvedQuiz) {
+        const liveData = await callGoogleScript({ action: 'getLiveSessionData', session_id: data.session.id, room_code: code });
+        if (liveData && liveData.status === 'ok' && liveData.quiz) {
+          resolvedQuiz = liveData.quiz;
         }
       }
       if (resolvedQuiz) {
@@ -5102,13 +5127,32 @@ async function studentEnterRoom() {
     joinBtn.textContent = '⏳ กำลังตรวจสอบรายชื่อและโหลดข้อสอบห้อง ' + room + '...';
   }
 
-  await syncStudentRoomSessionFromCloud(room);
+  // ดึงข้อมูลห้องสอบ รายชื่อพนักงาน และความคืบหน้าข้อสอบพร้อมกันในรอบเดียว (Parallel) เพื่อเข้าสอบรอบแรกและรอบแก้ตัวได้ทันทีแบบ Real-time
+  const preKnownSess = (appState.activeSession && String(appState.activeSession.roomCode || '').trim().toUpperCase() === room)
+    ? appState.activeSession
+    : null;
+  const preStudentId = empId ? normalizeStudentIdForSession(empId, '') : '';
+
+  const [, preLookedUp, preProgRes] = await Promise.all([
+    syncStudentRoomSessionFromCloud(room),
+    (empId && !currentResolvedEmployee) ? lookupStudentEmployeeNow() : Promise.resolve(currentResolvedEmployee),
+    (appSettings.gasWebAppUrl && empId)
+      ? callGoogleScript({
+          action: 'getStudentProgress',
+          session_id: preKnownSess?.id || '',
+          room_code: room,
+          student_id: preStudentId,
+          emp_id: empId
+        })
+      : Promise.resolve(null)
+  ]);
+
   let session = appState.activeSession;
   let sessionMatchesRoom = Boolean(session && String(session.roomCode || '').trim().toUpperCase() === room);
 
-  // หากเพิ่งกด Launch บนเครื่องผู้สอนเมื่อสักครู่ ให้ลองเช็กซ้ำอีก 1 ครั้งหลัง 600ms ก่อนแจ้งว่ายังไม่เปิดสอบ
+  // หากเพิ่งกด Launch บนเครื่องผู้สอนเมื่อสักครู่ ให้ลองเช็กซ้ำอีก 1 ครั้งหลัง 500ms ก่อนแจ้งว่ายังไม่เปิดสอบ
   if ((!session || !sessionMatchesRoom || session.status === 'finished' || session.status === 'cleared') && appSettings.gasWebAppUrl) {
-    await new Promise(r => setTimeout(r, 600));
+    await new Promise(r => setTimeout(r, 500));
     await syncStudentRoomSessionFromCloud(room);
     session = appState.activeSession;
     sessionMatchesRoom = Boolean(session && String(session.roomCode || '').trim().toUpperCase() === room);
@@ -5118,11 +5162,8 @@ async function studentEnterRoom() {
 
   // ค้นหาชื่อพนักงานอัตโนมัติจากรหัสพนักงานหากยังไม่ได้ดึงชื่อ
   let name = (document.getElementById('stuNameInput')?.value || '').trim();
-  if (empId && !currentResolvedEmployee) {
-    const lookedUp = await lookupStudentEmployeeNow();
-    if (lookedUp) {
-      name = `${lookedUp.employeeId} ${lookedUp.fullName}`.trim();
-    }
+  if (!name && preLookedUp) {
+    name = `${preLookedUp.employeeId} ${preLookedUp.fullName}`.trim();
   }
   if (!name && empId) {
     const manualName = (document.getElementById('stuManualNameInput')?.value || '').trim();
@@ -5199,14 +5240,17 @@ async function studentEnterRoom() {
   let cloudFirstAttemptPct = undefined;
   let cloudAlreadyPassed = false;
   if (appSettings.gasWebAppUrl) {
-    if (joinBtn) joinBtn.textContent = '⏳ กำลังตรวจสอบความคืบหน้าข้อสอบเดิม...';
-    const progRes = await callGoogleScript({
-      action: 'getStudentProgress',
-      session_id: session.id,
-      room_code: room,
-      student_id: studentId,
-      emp_id: empId
-    });
+    let progRes = (preProgRes && (!preKnownSess || String(preKnownSess.id) === String(session.id))) ? preProgRes : null;
+    if (!progRes) {
+      if (joinBtn) joinBtn.textContent = '⏳ กำลังตรวจสอบความคืบหน้าข้อสอบเดิม...';
+      progRes = await callGoogleScript({
+        action: 'getStudentProgress',
+        session_id: session.id,
+        room_code: room,
+        student_id: studentId,
+        emp_id: empId
+      });
+    }
     if (progRes && progRes.status === 'ok') {
       if (progRes.response) cloudResp = progRes.response;
       cloudTotalAttempts = Number(progRes.totalAttempts || 0);
@@ -6062,7 +6106,8 @@ const GAS_READ_GET_ACTIONS = new Set([
   'getStudentProgress',
   'lookupEmployee',
   'getEmployeeDirectory',
-  'getLiveSessionData'
+  'getLiveSessionData',
+  'getLiveResponsesFast'
 ]);
 
 async function callGoogleScript(payload) {
@@ -6257,7 +6302,7 @@ async function testGoogleSheetConnection() {
   }
   statusEl.textContent = '⏳ กำลังทดสอบเชื่อมต่อและสร้างตารางฐานข้อมูลใน Google Sheets & Drive...';
   appSettings.gasWebAppUrl = url;
-  const res = await callGoogleScript({ action: 'ping' });
+  const res = await callGoogleScript({ action: 'ping', force_setup: 1 });
   if (res && res.status === 'ok') {
     statusEl.innerHTML = `<span style="color:#16a34a;font-weight:700;">✅ เชื่อมต่อสำเร็จ! Google Sheets และโฟลเดอร์ Google Drive พร้อมใช้งานแล้ว</span>`;
     showToast('เชื่อมต่อ Google Sheets & Drive สำเร็จ!');
@@ -6277,10 +6322,63 @@ async function syncQuizToGoogleSheet(quiz) {
   return await callGoogleScript({ action: 'saveQuiz', quiz: cleanPayload });
 }
 
-let studentSyncQueuePromise = Promise.resolve();
+// ระบบส่งคำตอบแบบ Latest-State Coalescing: รวมคำตอบล่าสุดของรอบสอบเดียวกันให้อัตโนมัติ ไม่เกิดคิวค้าง 40 คำขอ ทำให้หน้า Live Results อัปเดตแบบ Real-time ทันที!
+const pendingStudentSyncMap = new Map();
+const unsentNewAttemptRespIds = new Set();
+let isDrainingStudentSync = false;
+let activeStudentSyncDrainPromise = Promise.resolve();
+
+async function drainPendingStudentSyncs() {
+  if (isDrainingStudentSync) return activeStudentSyncDrainPromise;
+  isDrainingStudentSync = true;
+  activeStudentSyncDrainPromise = (async () => {
+    try {
+      while (pendingStudentSyncMap.size > 0) {
+        const firstEntry = pendingStudentSyncMap.entries().next().value;
+        if (!firstEntry) break;
+        const [respKey, job] = firstEntry;
+        pendingStudentSyncMap.delete(respKey);
+
+        const payloadToSend = job.payloadSnapshot;
+        if (job.hasAnsweredAny && unsentNewAttemptRespIds.has(respKey)) {
+          payloadToSend.isNewAttempt = true;
+          unsentNewAttemptRespIds.delete(respKey);
+        }
+
+        const syncRes = await callGoogleScript({
+          action: 'submitAnswer',
+          payload: payloadToSend
+        });
+        if (syncRes && syncRes.status === 'ok') {
+          const liveTarget = (appState.responses || []).find(r => r && String(r.id) === respKey) || job.respRef;
+          if (liveTarget) {
+            if (syncRes.attemptCount !== undefined && Number(syncRes.attemptCount) > 0) {
+              liveTarget.attemptCount = Number(syncRes.attemptCount);
+            }
+            if (Array.isArray(syncRes.attemptScores) && syncRes.attemptScores.length > 0) {
+              liveTarget.attemptScores = syncRes.attemptScores
+                .map(s => parseFloat(String(s).replace('%', '')))
+                .filter(n => !isNaN(n));
+              if (liveTarget.attemptScores.length > 0) {
+                liveTarget.firstAttemptPercent = liveTarget.attemptScores[0];
+              }
+            }
+            saveAppState(false);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Real-time coalesced sync error:', err);
+    } finally {
+      isDrainingStudentSync = false;
+    }
+  })();
+  return activeStudentSyncDrainPromise;
+}
 
 function syncStudentResponseToGoogleSheet(resp, quiz) {
   if (!appSettings.gasWebAppUrl || !resp || !quiz) return Promise.resolve();
+  const respKey = String(resp.id || ('RESP_' + Date.now()));
   const passPercent = quiz?.passPercent !== undefined ? Number(quiz.passPercent) : 80;
   const answersClone = JSON.parse(JSON.stringify(resp.answers || {}));
   const orderedLabels = (quiz.questions || []).map((q, idx) => {
@@ -6289,11 +6387,14 @@ function syncStudentResponseToGoogleSheet(resp, quiz) {
     return `${a.isCorrect ? '✓' : '✕'} ${a.value}`;
   });
   const hasAnsweredAny = Object.keys(answersClone).some(k => answersClone[k] && String(answersClone[k].value ?? '').trim() !== '');
-  const sendIsNewAttempt = Boolean(resp.isNewAttempt && hasAnsweredAny);
-  if (sendIsNewAttempt) {
+  if (resp.isNewAttempt) {
+    unsentNewAttemptRespIds.add(respKey);
     resp.isNewAttempt = false;
   }
+  const sendIsNewAttempt = Boolean(hasAnsweredAny && unsentNewAttemptRespIds.has(respKey));
+
   const payloadSnapshot = Object.assign({}, resp, {
+    id: respKey,
     answers: answersClone,
     isNewAttempt: sendIsNewAttempt,
     quizId: quiz.id,
@@ -6305,30 +6406,14 @@ function syncStudentResponseToGoogleSheet(resp, quiz) {
     orderedAnswerLabels: orderedLabels
   });
 
-  // เรียงคิวส่งตามลำดับ (FIFO) เพื่อป้องกันคำตอบข้อที่ 39 กับข้อที่ 40 (completed=true) วิ่งแซงกันบน Google Apps Script
-  studentSyncQueuePromise = studentSyncQueuePromise.then(async () => {
-    const syncRes = await callGoogleScript({
-      action: 'submitAnswer',
-      payload: payloadSnapshot
-    });
-    if (syncRes && syncRes.status === 'ok') {
-      const liveTarget = (appState.responses || []).find(r => r && String(r.id) === String(resp.id)) || resp;
-      if (Array.isArray(syncRes.attemptScores) && syncRes.attemptScores.length > 0) {
-        liveTarget.attemptScores = syncRes.attemptScores
-          .map(s => parseFloat(String(s).replace('%', '')))
-          .filter(n => !isNaN(n));
-        if (liveTarget.attemptScores.length > 0) {
-          liveTarget.firstAttemptPercent = liveTarget.attemptScores[0];
-          liveTarget.attemptCount = Math.max(Number(liveTarget.attemptCount || 1), liveTarget.attemptScores.length);
-        }
-        saveAppState(false);
-      }
-    }
-  }).catch(err => {
-    console.warn('Queue sync error:', err);
+  // แทนที่สถานะที่ยังไม่ได้ส่งของรอบเดียวกันด้วยข้อมูลคำตอบล่าสุดทันที (ไม่ต่อคิวซ้ำ 40 รอบ!)
+  pendingStudentSyncMap.set(respKey, {
+    payloadSnapshot,
+    hasAnsweredAny,
+    respRef: resp
   });
 
-  return studentSyncQueuePromise;
+  return drainPendingStudentSyncs();
 }
 
 async function manualSyncFromGoogleSheet() {
@@ -6336,12 +6421,16 @@ async function manualSyncFromGoogleSheet() {
     openModal('settingsModal');
     return showToast('กรุณาใส่ Google Apps Script Web App URL เพื่อซิงค์กับ Google Sheets');
   }
-  showToast('🔄 กำลังดึงข้อมูลล่าสุดจาก Google Sheets...');
+  showToast('🔄 กำลังดึงข้อมูลสดล่าสุดจาก Google Sheets...');
   await pollLiveFromGoogleSheet(true);
 }
 
+let livePollInFlight = false;
+let lastStudentTeacherPacedPollMs = 0;
+
 async function pollLiveFromGoogleSheet(notify = false) {
   if (!appSettings.gasWebAppUrl) return;
+  if (livePollInFlight && !notify) return;
 
   const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
   if (isStudentViewOpen) {
@@ -6349,13 +6438,19 @@ async function pollLiveFromGoogleSheet(notify = false) {
     const stuTypedRoom = String(document.getElementById('stuRoomInput')?.value || appSettings.roomCode || '').trim().toUpperCase();
     const curSess = appState.activeSession;
     const sessMatchesStuRoom = Boolean(curSess && String(curSess.roomCode || '').trim().toUpperCase() === stuTypedRoom);
-    // หากผู้เข้าสอบสแกน QR รออยู่หน้าเข้าห้องสอบ ให้ดึงสถานะห้องสอบอัตโนมัติทุก 3.5 วินาที ทันทีที่ผู้สอนกด Launch จะขึ้นชื่อข้อสอบให้เข้าสอบได้ทันทีโดยไม่ต้องสแกนใหม่!
+    // หากผู้เข้าสอบสแกน QR รออยู่หน้าเข้าห้องสอบ ให้ดึงสถานะห้องสอบอัตโนมัติ ทันทีที่ผู้สอนกด Launch จะขึ้นชื่อข้อสอบให้เข้าสอบได้ทันที
     if (loginStepVisible && stuTypedRoom && (!curSess || !sessMatchesStuRoom || curSess.status === 'finished' || curSess.status === 'cleared')) {
       if (!studentRoomSyncInFlight) {
         await syncStudentRoomSessionFromCloud(stuTypedRoom);
       }
       return;
     }
+    // ขณะผู้เข้าสอบกำลังทำข้อสอบอยู่ ไม่ต้องดึงข้อมูลหนักของผู้เข้าสอบคนอื่นซ้ำทุกวินาที (ยกเว้นโหมด Teacher Paced ที่ต้องเช็กข้อปัจจุบันของผู้สอน)
+    const isTeacherPaced = curSess && curSess.settings?.deliveryMethod === 'teacher_paced';
+    if (!isTeacherPaced) return;
+    const nowMs = Date.now();
+    if (!notify && nowMs - lastStudentTeacherPacedPollMs < 2500) return;
+    lastStudentTeacherPacedPollMs = nowMs;
   }
 
   // หากหน้า Live Results ถูกล้างแล้วและไม่มี activeSession ในเครื่อง ให้ไม่ดึง session เก่ากลับมา
@@ -6363,34 +6458,67 @@ async function pollLiveFromGoogleSheet(notify = false) {
 
   const activeRoom = (isStudentViewOpen ? (currentStudent.roomCode || String(document.getElementById('stuRoomInput')?.value || getTabRoomCode())) : getTabRoomCode()).toUpperCase().trim();
   const clearedSet = new Set(appState.clearedSessionIds || []);
-  const data = await callGoogleScript({ action: 'getAllData' });
-  if (data && data.status === 'ok') {
-    if (Array.isArray(data.sessions) && data.sessions.length > 0) {
-      const roomSessions = data.sessions.filter(s =>
-        String(s.roomCode).toUpperCase() === activeRoom &&
-        s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id) &&
-        (isStudentViewOpen || isSessionVisibleToCurrentTrainer(s))
-      );
-      if (roomSessions.length > 0) {
-        const latestSess = roomSessions[roomSessions.length - 1];
-        if (appState.quizzes.some(q => q.id === latestSess.quizId)) {
-          appState.activeSession = latestSess;
-          if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
-            appState.activeSessionsByRoom = {};
-          }
-          appState.activeSessionsByRoom[activeRoom] = latestSess;
-        }
+  livePollInFlight = true;
+  try {
+    // ใช้ช่องทางความเร็วสูง getLiveResponsesFast (~2KB, ~150ms) แทน getAllData (~750KB) เพื่อให้รายชื่อและผลคะแนนทั้งรอบแรกและรอบแก้ตัวขึ้นแบบ Real-time ทันที!
+    let data = await callGoogleScript({
+      action: 'getLiveResponsesFast',
+      session_id: appState.activeSession?.id || '',
+      room_code: activeRoom
+    });
+
+    // Fallback กรณีผู้ใช้ยังไม่ได้กด Deploy Code.gs เวอร์ชันล่าสุดบน Apps Script
+    if (!data || (data.status !== 'ok' && data.status !== 'empty')) {
+      const legacyAll = await callGoogleScript({ action: 'getAllData' });
+      if (legacyAll && legacyAll.status === 'ok') {
+        const roomSessions = (legacyAll.sessions || []).filter(s =>
+          String(s.roomCode).toUpperCase() === activeRoom &&
+          s.status !== 'finished' && s.status !== 'cleared' && !clearedSet.has(s.id) &&
+          (isStudentViewOpen || isSessionVisibleToCurrentTrainer(s))
+        );
+        const latestSess = roomSessions[roomSessions.length - 1] || appState.activeSession;
+        data = {
+          status: latestSess ? 'ok' : 'empty',
+          session: latestSess,
+          responses: legacyAll.responses || []
+        };
       }
     }
-    if (Array.isArray(data.responses) && appState.activeSession && !clearedSet.has(appState.activeSession.id)) {
-      mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
+
+    if (data && data.status === 'ok') {
+      if (data.session && data.session.status !== 'finished' && data.session.status !== 'cleared' && !clearedSet.has(data.session.id)) {
+        if (isStudentViewOpen || isSessionVisibleToCurrentTrainer(data.session)) {
+          if (!appState.quizzes.some(q => String(q.id) === String(data.session.quizId))) {
+            const fullSess = await callGoogleScript({
+              action: 'getLiveSessionData',
+              session_id: data.session.id,
+              room_code: activeRoom
+            });
+            if (fullSess && fullSess.status === 'ok' && fullSess.quiz) {
+              appState.quizzes.unshift(fullSess.quiz);
+            }
+          }
+          if (appState.quizzes.some(q => String(q.id) === String(data.session.quizId))) {
+            appState.activeSession = data.session;
+            if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+              appState.activeSessionsByRoom = {};
+            }
+            appState.activeSessionsByRoom[activeRoom] = data.session;
+          }
+        }
+      }
+      if (Array.isArray(data.responses) && appState.activeSession && !clearedSet.has(appState.activeSession.id)) {
+        mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
+      }
+      saveAppState(false);
+      if (!isStudentViewOpen && document.getElementById('view-live')?.classList.contains('active')) {
+        renderLiveResultsTable();
+      }
+      syncStudentTeacherPacedIfActive();
+      if (notify) showToast('✅ ซิงค์รายชื่อผู้เข้าสอบและผลคะแนนสดเรียบร้อยแล้ว!');
     }
-    saveAppState(false);
-    if (!isStudentViewOpen && document.getElementById('view-live')?.classList.contains('active')) {
-      renderLiveResultsTable();
-    }
-    syncStudentTeacherPacedIfActive();
-    if (notify) showToast('✅ ซิงค์รายชื่อผู้เข้าสอบและผลคะแนนจาก Google Sheets เรียบร้อยแล้ว!');
+  } finally {
+    livePollInFlight = false;
   }
 }
 
