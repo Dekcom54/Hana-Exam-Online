@@ -71,6 +71,10 @@ if (window.pdfjsLib) {
 // ช่องทางสื่อสาร Real-time ระหว่างแท็บผู้คุมสอบและแท็บผู้เข้าสอบ
 const liveChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('hana_exam_realtime_channel') : null;
 
+const DEFAULT_SUPABASE_URL = 'https://jeiplucibqyhnfqijbba.supabase.co';
+const DEFAULT_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_5cNjoZBHv0U59NCF8AtlLA_HOKTGlKT';
+const SUPABASE_IMAGE_BUCKET = 'exam-images';
+
 const DEFAULT_GAS_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzSEMEiZ33E0FEhCmQmgsxueaTijfJNXDG_R_B54ix59EBRBN0TcSa3VfWSM1LbrCkE/exec';
 const OLD_GAS_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycby3V0oPb2vz7qu2b-RXjCqjMYtdEiySGYcnDmh375IbJBfjS8DTJQ-4z0hOSO0gXL1B/exec';
 const DRIVE_IMAGES_ROOT_FOLDER_ID = '1SMXkHtdsCvcNCMTfosakUcf7xnEMJdBE';
@@ -80,12 +84,41 @@ const DRIVE_IMAGES_ROOT_FOLDER_URL = 'https://drive.google.com/drive/folders/1SM
 const localImageDataUrlCache = {};
 
 let appSettings = {
+  supabaseUrl: DEFAULT_SUPABASE_URL,
+  supabaseKey: DEFAULT_SUPABASE_PUBLISHABLE_KEY,
   sheetDocUrl: 'https://docs.google.com/spreadsheets/d/1vPV2GXeJLxlCXrMkbHUSVWUZyLSDT4SnjjhxOEIALGQ/edit',
   gasWebAppUrl: DEFAULT_GAS_WEB_APP_URL,
   driveFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID,
   geminiApiKey: '',
   roomCode: 'THANAT01'
 };
+
+let cachedSupabaseClient = null;
+let cachedSupabaseClientSig = '';
+
+function isSupabaseConfigured() {
+  return Boolean(
+    window.supabase &&
+    typeof window.supabase.createClient === 'function' &&
+    appSettings.supabaseUrl &&
+    appSettings.supabaseKey
+  );
+}
+
+function getSupabaseClient() {
+  if (!isSupabaseConfigured()) return null;
+  const url = String(appSettings.supabaseUrl).trim().replace(/\/+$/, '');
+  const key = String(appSettings.supabaseKey).trim();
+  const sig = `${url}::${key}`;
+  if (!cachedSupabaseClient || cachedSupabaseClientSig !== sig) {
+    cachedSupabaseClient = window.supabase.createClient(url, key, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      realtime: { params: { eventsPerSecond: 40 } }
+    });
+    cachedSupabaseClientSig = sig;
+  }
+  return cachedSupabaseClient;
+}
 
 function getDefaultRooms() {
   const now = '2026-11-17T08:00:00.000Z';
@@ -1322,6 +1355,10 @@ function loadSettings() {
       sessionStorage.setItem(TAB_ROOM_STORAGE_KEY, String(appSettings.roomCode).toUpperCase().trim());
     }
   } catch (e) {}
+  if (!appSettings.customSupabaseSaved) {
+    appSettings.supabaseUrl = DEFAULT_SUPABASE_URL;
+    appSettings.supabaseKey = DEFAULT_SUPABASE_PUBLISHABLE_KEY;
+  }
   // ใช้ลิงก์ Apps Script หลักโดยอัตโนมัติสำหรับผู้สอนและผู้เข้าสอบทุกคน (ยกเว้นกรณี Admin ตั้งค่าลิงก์ใหม่ไว้เองในหน้า Settings)
   if (!appSettings.customGasUrlSaved) {
     if (!appSettings.gasWebAppUrl || !appSettings.gasWebAppUrl.includes('AKfycbzSEMEiZ33E0FEhCmQmgsxueaTijfJNXDG_R_B54ix59EBRBN0TcSa3VfWSM1LbrCkE')) {
@@ -1331,6 +1368,10 @@ function loadSettings() {
   appSettings.sheetDocUrl = 'https://docs.google.com/spreadsheets/d/1vPV2GXeJLxlCXrMkbHUSVWUZyLSDT4SnjjhxOEIALGQ/edit';
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
 
+  const sbUrlEl = document.getElementById('settingSupabaseUrl');
+  const sbKeyEl = document.getElementById('settingSupabaseKey');
+  if (sbUrlEl) sbUrlEl.value = appSettings.supabaseUrl || DEFAULT_SUPABASE_URL;
+  if (sbKeyEl) sbKeyEl.value = appSettings.supabaseKey || DEFAULT_SUPABASE_PUBLISHABLE_KEY;
   document.getElementById('settingSheetDocUrl').value = appSettings.sheetDocUrl;
   document.getElementById('settingGasWebAppUrl').value = appSettings.gasWebAppUrl;
   document.getElementById('settingGeminiKey').value = appSettings.geminiApiKey || '';
@@ -1338,6 +1379,14 @@ function loadSettings() {
 }
 
 function saveAppSettings() {
+  const sbUrlInput = document.getElementById('settingSupabaseUrl');
+  const sbKeyInput = document.getElementById('settingSupabaseKey');
+  if (sbUrlInput) appSettings.supabaseUrl = sbUrlInput.value.trim();
+  if (sbKeyInput) appSettings.supabaseKey = sbKeyInput.value.trim();
+  appSettings.customSupabaseSaved = true;
+  cachedSupabaseClient = null;
+  resetSupabaseLiveSubscriptions();
+
   appSettings.sheetDocUrl = document.getElementById('settingSheetDocUrl').value.trim() || 'https://docs.google.com/spreadsheets/u/0/';
   appSettings.gasWebAppUrl = document.getElementById('settingGasWebAppUrl').value.trim();
   appSettings.customGasUrlSaved = true;
@@ -1346,21 +1395,26 @@ function saveAppSettings() {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
   updateDbStatusIndicator();
   closeModal('settingsModal');
-  showToast('บันทึกการตั้งค่า Google Sheets & AI เรียบร้อยแล้ว');
-  if (appSettings.gasWebAppUrl) {
-    syncAllToGoogleSheets();
-  }
+  showToast('บันทึกการตั้งค่า Supabase Realtime & Google Sheets เรียบร้อยแล้ว');
+  ensureSupabaseLiveSubscription();
+  syncAllToGoogleSheets();
 }
 
 function updateDbStatusIndicator() {
   const dot = document.getElementById('dbStatusDot');
   const txt = document.getElementById('dbStatusText');
-  if (appSettings.gasWebAppUrl) {
+  if (isSupabaseConfigured() && appSettings.gasWebAppUrl) {
+    dot.style.background = '#22c55e';
+    txt.textContent = 'Supabase + Sheets';
+  } else if (isSupabaseConfigured()) {
+    dot.style.background = '#10b981';
+    txt.textContent = 'Supabase Live';
+  } else if (appSettings.gasWebAppUrl) {
     dot.style.background = '#22c55e';
     txt.textContent = 'Google Sheets';
   } else {
     dot.style.background = '#f59e0b';
-    txt.textContent = 'ตั้งค่า Sheet/AI';
+    txt.textContent = 'ตั้งค่า DB/AI';
   }
 }
 
@@ -1453,6 +1507,7 @@ function ensureRoomExistsInList(roomCode, roomName = '', department = 'ทั่
     };
     appState.rooms.unshift(newRoom);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+    saveRoomToSupabase(newRoom);
     if (appSettings.gasWebAppUrl) {
       callGoogleScript({ action: 'saveRoom', room: newRoom });
     }
@@ -1514,7 +1569,7 @@ function updateRoomBadges() {
     // สำหรับ QR Code ใช้ลิงก์สั้นที่คมชัดสแกนติดง่ายทุกกล้องมือถือ พร้อมแนบ sid ป้องกันแคชค้างบนมือถือ
     const sidParam = (visibleSession && visibleSession.id) ? `&sid=${encodeURIComponent(visibleSession.id)}` : '';
     const shortUrl = `${window.location.origin}${window.location.pathname}?mode=student&room=${encodeURIComponent(code)}${sidParam}`;
-    const qrTarget = (!appSettings.gasWebAppUrl && inviteUrl.length <= 600) ? inviteUrl : shortUrl;
+    const qrTarget = (!isSupabaseConfigured() && !appSettings.gasWebAppUrl && inviteUrl.length <= 600) ? inviteUrl : shortUrl;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=240x240&ecc=M&margin=8&data=${encodeURIComponent(qrTarget)}`;
   }
 
@@ -1568,6 +1623,7 @@ function createNewRoom() {
   nameInput.value = '';
   deptInput.value = '';
 
+  saveRoomToSupabase(roomObj);
   if (appSettings.gasWebAppUrl) {
     callGoogleScript({ action: 'saveRoom', room: roomObj });
   }
@@ -1580,6 +1636,7 @@ function selectActiveRoom(roomCode, notify = true) {
   const mapSess = appState.activeSessionsByRoom?.[code] || null;
   appState.activeSession = (mapSess && isSessionVisibleToCurrentTrainer(mapSess)) ? mapSess : null;
   saveAppState(false);
+  ensureSupabaseLiveSubscription();
   updateRoomBadges();
   renderRoomsManagement();
   renderQuizLibrary();
@@ -1610,6 +1667,7 @@ function deleteRoomByCode(roomCode) {
   saveAppState();
   updateRoomBadges();
   renderRoomsManagement();
+  deleteRoomFromSupabase(code);
   if (appSettings.gasWebAppUrl) {
     callGoogleScript({ action: 'deleteRoom', room_code: code });
   }
@@ -1892,6 +1950,7 @@ function deleteQuizById(quizId) {
   }
   saveAppState();
   renderQuizLibrary();
+  deleteQuizFromSupabase(quizId);
   if (appSettings.gasWebAppUrl) {
     callGoogleScript({ action: 'deleteQuiz', quiz_id: quizId });
   }
@@ -2236,8 +2295,35 @@ async function handleBuilderQuestionImageUpload(idx, event) {
   try {
     const { dataUrl, mimeType } = await compressImageFileToDataUrl(file, 1100, 0.84);
     builderQuestions[idx].imageUrl = dataUrl;
-    builderQuestions[idx]._uploadingDrive = Boolean(appSettings.gasWebAppUrl);
+    builderQuestions[idx]._uploadingDrive = Boolean(isSupabaseConfigured() || appSettings.gasWebAppUrl);
     renderBuilderQuestions();
+
+    if (isSupabaseConfigured()) {
+      showToast(`⏳ กำลังอัปโหลดรูปข้อที่ ${idx + 1} ขึ้น Supabase Storage ความเร็วสูง...`);
+      const sbImgUrl = await uploadDataUrlToSupabaseStorage(dataUrl, quizTitle, `Q${idx + 1}`, mimeType);
+      if (builderQuestions[idx]) {
+        builderQuestions[idx]._uploadingDrive = false;
+        if (sbImgUrl) {
+          builderQuestions[idx].imageUrl = sbImgUrl;
+          localImageDataUrlCache[sbImgUrl] = dataUrl;
+          renderBuilderQuestions();
+          showToast(`⚡ อัปโหลดรูปข้อที่ ${idx + 1} ขึ้น Supabase Storage สำเร็จ!`);
+          // สำรองรูปลงโฟลเดอร์ Google Drive เบื้องหลังโดยไม่บล็อกผู้สอน
+          if (appSettings.gasWebAppUrl && !driveUploadKnownUnavailable) {
+            callGoogleScript({
+              action: 'uploadQuestionImage',
+              quizTitle: quizTitle,
+              questionNum: idx + 1,
+              fileName: `Q${idx + 1}_${file.name}`,
+              mimeType: mimeType,
+              base64Data: dataUrl,
+              rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+            }).catch(() => {});
+          }
+          return;
+        }
+      }
+    }
 
     if (appSettings.gasWebAppUrl) {
       showToast(`⏳ กำลังอัปโหลดรูปข้อที่ ${idx + 1} ไปยังโฟลเดอร์ "${quizTitle}" ใน Google Drive...`);
@@ -2364,10 +2450,37 @@ async function handleBuilderOptionImageUpload(qIdx, optIdx, event) {
     if (Array.isArray(q.options) && isDefaultPlaceholderOptionText(q.options[optIdx])) {
       q.options[optIdx] = `${letter}. `;
     }
-    const shouldTryDrive = Boolean(appSettings.gasWebAppUrl && !driveUploadKnownUnavailable);
-    q._uploadingOptionCount = (q._uploadingOptionCount || 0) + (shouldTryDrive ? 1 : 0);
+    const shouldTryCloud = Boolean(isSupabaseConfigured() || (appSettings.gasWebAppUrl && !driveUploadKnownUnavailable));
+    q._uploadingOptionCount = (q._uploadingOptionCount || 0) + (shouldTryCloud ? 1 : 0);
     renderBuilderQuestions();
 
+    if (isSupabaseConfigured()) {
+      const sbOptUrl = await uploadDataUrlToSupabaseStorage(dataUrl, quizTitle, `Q${qIdx + 1}_Opt${letter}`, mimeType);
+      if (builderQuestions[qIdx]) {
+        builderQuestions[qIdx]._uploadingOptionCount = Math.max(0, (builderQuestions[qIdx]._uploadingOptionCount || 1) - 1);
+      }
+      if (sbOptUrl && builderQuestions[qIdx]) {
+        if (!Array.isArray(builderQuestions[qIdx].optionImages)) builderQuestions[qIdx].optionImages = [];
+        builderQuestions[qIdx].optionImages[optIdx] = sbOptUrl;
+        localImageDataUrlCache[sbOptUrl] = dataUrl;
+        renderBuilderQuestions();
+        showToast(`⚡ อัปโหลดรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1} ขึ้น Supabase สำเร็จ!`);
+        if (appSettings.gasWebAppUrl && !driveUploadKnownUnavailable) {
+          callGoogleScript({
+            action: 'uploadQuestionImage',
+            quizTitle: quizTitle,
+            questionNum: `${qIdx + 1}_Opt${letter}`,
+            fileName: `Q${qIdx + 1}_Opt${letter}_${file.name}`,
+            mimeType: mimeType,
+            base64Data: dataUrl,
+            rootFolderId: DRIVE_IMAGES_ROOT_FOLDER_ID
+          }).catch(() => {});
+        }
+        return;
+      }
+    }
+
+    const shouldTryDrive = Boolean(appSettings.gasWebAppUrl && !driveUploadKnownUnavailable);
     if (shouldTryDrive) {
       showToast(`⏳ กำลังอัปโหลดรูปตัวเลือก ${letter} ข้อที่ ${qIdx + 1}...`);
       const res = await callGoogleScript({
@@ -2596,7 +2709,7 @@ async function ensureQuizSyncedToCloud(quiz, opts = {}) {
     saveAppState(false);
   }
 
-  if (!appSettings.gasWebAppUrl) return { status: 'local_only' };
+  if (!isSupabaseConfigured() && !appSettings.gasWebAppUrl) return { status: 'local_only' };
 
   const health = inspectQuizSyncHealth(quiz);
   const currentFp = computeQuizSyncFingerprint(quiz);
@@ -2610,7 +2723,23 @@ async function ensureQuizSyncedToCloud(quiz, opts = {}) {
 
   inFlightQuizSyncPromises[quiz.id] = (async () => {
     try {
-      const upStats = await uploadAllPendingQuizImagesToDrive(quiz, onProgress);
+      // 1) อัปโหลดรูปภาพ Base64 ที่ยังค้างอยู่ขึ้น Supabase Storage (ความเร็วสูง โหลดบนมือถือทันที) ก่อนบันทึก
+      let upStats = { uploaded: 0, failed: 0 };
+      if (isSupabaseConfigured()) {
+        upStats = await uploadAllPendingQuizImagesToSupabase(quiz, onProgress);
+        const sbSaved = await saveQuizToSupabase(quiz);
+        if (sbSaved) {
+          quiz._cloudSyncedFingerprint = computeQuizSyncFingerprint(quiz);
+          saveAppState(false);
+          renderQuizLibrary();
+          // สั่งให้ Apps Script ดึงชุดข้อสอบและสร้างแท็บ <ชื่อข้อสอบ> ใน Google Sheet เบื้องหลังโดยไม่หน่วงหน้าเว็บ!
+          triggerAppsScriptSyncFromSupabase(false, { quiz_id: quiz.id });
+          return { status: 'ok', source: 'supabase', upStats };
+        }
+      }
+
+      // Fallback กรณีไม่ได้เชื่อมต่อ Supabase ให้ซิงก์ตรงเข้า Google Sheets เหมือนเดิม
+      upStats = await uploadAllPendingQuizImagesToDrive(quiz, onProgress);
       const syncRes = await syncQuizToGoogleSheet(quiz);
       if (syncRes) {
         if (syncRes.uploadedImages) {
@@ -2845,9 +2974,9 @@ async function saveBuilderQuiz() {
     saveAppState();
     renderQuizLibrary();
 
-    if (appSettings.gasWebAppUrl) {
-      if (saveBtn) saveBtn.textContent = `⏳ กำลังซิงก์ข้อสอบ ${cleanQuestions.length} ข้อ และรูปภาพขึ้นระบบอัตโนมัติ...`;
-      showToast(`💾 กำลังบันทึกและซิงก์ชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) อัตโนมัติ...`);
+    if (isSupabaseConfigured() || appSettings.gasWebAppUrl) {
+      if (saveBtn) saveBtn.textContent = `⏳ กำลังบันทึกข้อสอบ ${cleanQuestions.length} ข้อ ขึ้น Supabase & ซิงก์ Google Sheet...`;
+      showToast(`💾 กำลังบันทึกชุดข้อสอบ "${title}" (${cleanQuestions.length} ข้อ) ขึ้น Supabase...`);
       await ensureQuizSyncedToCloud(savedQuiz, {
         force: true,
         onProgress: (done, total) => {
@@ -3385,6 +3514,7 @@ function quickCreateConcurrentRoomFromLaunch() {
   setTabRoomCode(newCode, false);
   saveAppState(false);
 
+  saveRoomToSupabase(newRoom);
   if (appSettings.gasWebAppUrl) {
     callGoogleScript({ action: 'saveRoom', room: newRoom });
   }
@@ -3495,13 +3625,20 @@ async function startNewLiveSession(quizId, activityType = 'quiz', customSettings
   renderQuizLibrary();
   updateRoomBadges();
   switchTab('live');
-  showToast(`🚀 เปิดห้องสอบ "${quiz.title}" ในห้อง ${newSession.roomCode} เรียบร้อยแล้ว!`);
+  ensureSupabaseLiveSubscription();
+  showToast(`🚀 เปิดห้องสอบ "${quiz.title}" ในห้อง ${newSession.roomCode} แบบ Real-time เรียบร้อยแล้ว!`);
 
-  if (appSettings.gasWebAppUrl) {
-    // 1) เปิดห้องสอบ (startSession) บน Google Sheets ทันทีใน < 1 วินาที เพื่อให้มือถือสแกน QR Code เข้าสอบได้ทันที!
-    // 2) พร้อมซิงก์ชุดข้อสอบและรูปตัวเลือกทั้งหมด (ไม่ตัดรูป Base64 ทิ้ง!) ขึ้น Google Sheets / ImageStore อัตโนมัติควบคู่กันทันที
-    await compactAllPendingOptionImagesInQuiz(quiz);
-    const needsQuizSave = quiz._cloudSyncedFingerprint !== computeQuizSyncFingerprint(quiz);
+  await compactAllPendingOptionImagesInQuiz(quiz);
+  const needsQuizSave = quiz._cloudSyncedFingerprint !== computeQuizSyncFingerprint(quiz);
+
+  if (isSupabaseConfigured()) {
+    await Promise.all([
+      startSessionInSupabase(newSession),
+      needsQuizSave ? ensureQuizSyncedToCloud(quiz, { force: true }) : Promise.resolve()
+    ]);
+    broadcastRealtimeLiveEvent(targetRoom, 'session_update', { session: newSession });
+    triggerAppsScriptSyncFromSupabase(false, { session_id: newSession.id, quiz_id: quiz.id });
+  } else if (appSettings.gasWebAppUrl) {
     if (needsQuizSave) {
       await Promise.all([
         callGoogleScript({ action: 'startSession', session: newSession }),
@@ -4384,6 +4521,10 @@ function teacherPaceMove(delta) {
   if (!session.settings) session.settings = {};
   session.settings.teacherPacedIndex = next;
   saveAppState();
+  if (isSupabaseConfigured()) {
+    updateSessionStatusInSupabase(session.id, session.status, session.settings);
+    broadcastRealtimeLiveEvent(session.roomCode, 'session_update', { session });
+  }
   if (appSettings.gasWebAppUrl) {
     callGoogleScript({
       action: 'updateSessionStatus',
@@ -4399,6 +4540,10 @@ function togglePauseActivity() {
   if (!appState.activeSession) return;
   appState.activeSession.status = appState.activeSession.status === 'paused' ? 'active' : 'paused';
   saveAppState();
+  if (isSupabaseConfigured()) {
+    updateSessionStatusInSupabase(appState.activeSession.id, appState.activeSession.status, appState.activeSession.settings);
+    broadcastRealtimeLiveEvent(appState.activeSession.roomCode, 'session_update', { session: appState.activeSession });
+  }
   if (appSettings.gasWebAppUrl) {
     callGoogleScript({
       action: 'updateSessionStatus',
@@ -4474,9 +4619,36 @@ async function finishCurrentActivity() {
   switchTab('reports');
   openReportDetail(reportObj.id);
   openExportResultsModal();
-  showToast('⏳ กำลังบันทึกผลสอบลงฐานข้อมูล Reports บน Google Sheets...');
 
-  if (appSettings.gasWebAppUrl) {
+  if (isSupabaseConfigured()) {
+    showToast('⚡ กำลังบันทึกผลสอบลง Supabase และสั่ง Apps Script ซิงก์รายงานเข้า Google Sheet...');
+    await Promise.all([
+      saveReportToSupabase(reportObj),
+      clearLiveSessionInSupabase(finishedSessionId, finishedRoomCode)
+    ]);
+    broadcastRealtimeLiveEvent(finishedRoomCode, 'session_update', {
+      session: { id: finishedSessionId, roomCode: finishedRoomCode, status: 'cleared' }
+    });
+    if (appSettings.gasWebAppUrl) {
+      triggerAppsScriptSyncFromSupabase(false, {
+        session_id: finishedSessionId,
+        quiz_id: quiz.id,
+        include_reports: true,
+        clear_session_id: finishedSessionId,
+        room_code: finishedRoomCode
+      }).then((syncRes) => {
+        if (!syncRes || syncRes.status !== 'ok') {
+          // Fallback กรณีผู้ใช้ยังไม่ได้ Deploy Code.gs ใหม่
+          Promise.all([
+            callGoogleScript({ action: 'saveReport', report: reportObj }),
+            callGoogleScript({ action: 'clearLiveSession', session_id: finishedSessionId, room_code: finishedRoomCode })
+          ]);
+        }
+      });
+    }
+    showToast('✅ จบการสอบ บันทึกลง Supabase และซิงก์รายงานเข้า Google Sheet เรียบร้อยแล้ว!');
+  } else if (appSettings.gasWebAppUrl) {
+    showToast('⏳ กำลังบันทึกผลสอบลงฐานข้อมูล Reports บน Google Sheets...');
     const [saveRes] = await Promise.all([
       callGoogleScript({ action: 'saveReport', report: reportObj }),
       callGoogleScript({ action: 'clearLiveSession', session_id: finishedSessionId, room_code: finishedRoomCode })
@@ -4510,11 +4682,20 @@ function clearLiveResultsAfterExport(sessionId) {
     appState.responses = (appState.responses || []).filter(r =>
       r.sessionId !== clearedId && r.sessionId !== sessionId
     );
+    if (isSupabaseConfigured()) {
+      clearLiveSessionInSupabase(clearedId, clearedRoom);
+      broadcastRealtimeLiveEvent(clearedRoom, 'session_update', {
+        session: { id: clearedId, roomCode: clearedRoom, status: 'cleared' }
+      });
+    }
     if (appSettings.gasWebAppUrl) {
       callGoogleScript({ action: 'clearLiveSession', session_id: clearedId, room_code: clearedRoom });
     }
   } else if (sessionId) {
     appState.responses = (appState.responses || []).filter(r => r.sessionId !== sessionId);
+    if (isSupabaseConfigured()) {
+      clearLiveSessionInSupabase(sessionId, '');
+    }
   }
   saveAppState();
   renderLiveResultsTable();
@@ -4709,16 +4890,16 @@ function handleStudentRoomInputChange() {
   if (rawRoom) appSettings.roomCode = rawRoom;
   updateStudentDetectedQuizBanner();
   if (studentRoomInputDebounceTimer) clearTimeout(studentRoomInputDebounceTimer);
-  if (rawRoom.length >= 3 && appSettings.gasWebAppUrl) {
+  if (rawRoom.length >= 3 && (isSupabaseConfigured() || appSettings.gasWebAppUrl)) {
     studentRoomInputDebounceTimer = setTimeout(() => {
       syncStudentRoomSessionFromCloud(rawRoom);
-    }, 400);
+    }, 320);
   }
 }
 
 async function syncStudentRoomSessionFromCloud(roomCode) {
   const code = String(roomCode || appSettings.roomCode || 'THANAT01').toUpperCase().trim();
-  if (!appSettings.gasWebAppUrl || !code) {
+  if ((!isSupabaseConfigured() && !appSettings.gasWebAppUrl) || !code) {
     studentRoomSyncInFlight = false;
     updateStudentDetectedQuizBanner();
     return false;
@@ -4726,7 +4907,6 @@ async function syncStudentRoomSessionFromCloud(roomCode) {
   studentRoomSyncInFlight = true;
   updateStudentDetectedQuizBanner();
   try {
-    // หากเครื่องผู้เข้าสอบมีชุดข้อสอบของห้องนี้พร้อมรูปครบอยู่แล้ว (เช่น จากลิงก์ &exam= หรือเพิ่งทำรอบที่ 1 เสร็จแล้วกดเข้าทำรอบแก้ตัวที่ 2) ให้ส่ง known_quiz_id เพื่อไม่ดึงรูปซ้ำให้เสียเวลา!
     let knownQuizId = '';
     const existingSess = (appState.activeSession && String(appState.activeSession.roomCode || '').trim().toUpperCase() === code)
       ? appState.activeSession
@@ -4738,23 +4918,39 @@ async function syncStudentRoomSessionFromCloud(roomCode) {
       }
     }
 
-    const reqPayload = {
-      action: 'getSessionByRoom',
-      room_code: code
-    };
-    if (knownQuizId) reqPayload.known_quiz_id = knownQuizId;
+    let data = null;
+    // 1) ดึงสถานะห้องสอบและชุดข้อสอบจาก Supabase ความเร็วสูงก่อน (< 100ms รองรับมือถือสแกน QR ทันที!)
+    if (isSupabaseConfigured()) {
+      data = await fetchSessionByRoomFromSupabase(code, knownQuizId);
+    }
 
-    const data = await callGoogleScript(reqPayload);
+    // 2) Fallback ไปดึงจาก Google Apps Script หากใน Supabase ยังไม่มีข้อมูล (เช่น ห้องเก่าก่อนย้ายระบบ)
+    if ((!data || data.status === 'error' || data.status === 'empty') && appSettings.gasWebAppUrl) {
+      const reqPayload = {
+        action: 'getSessionByRoom',
+        room_code: code
+      };
+      if (knownQuizId) reqPayload.known_quiz_id = knownQuizId;
+      const gasData = await callGoogleScript(reqPayload);
+      if (gasData && gasData.status === 'ok' && gasData.session) {
+        data = gasData;
+      } else if (!data && gasData) {
+        data = gasData;
+      }
+    }
+
     if (data && data.status === 'ok' && data.session) {
       let resolvedQuiz = data.quiz || null;
       if (!resolvedQuiz && data.quizAlreadyKnown && knownQuizId) {
         resolvedQuiz = (appState.quizzes || []).find(q => String(q.id) === knownQuizId) || null;
       }
-      // Fallback: หาก getSessionByRoom ยังไม่เจอ quiz ให้ค้นหาจากเครื่องหรือดึงเฉพาะชุดข้อสอบนั้น
       if (!resolvedQuiz) {
         resolvedQuiz = (appState.quizzes || []).find(q => String(q.id) === String(data.session.quizId)) || null;
       }
-      if (!resolvedQuiz) {
+      if (!resolvedQuiz && isSupabaseConfigured() && data.session.quizId) {
+        resolvedQuiz = await fetchQuizByIdFromSupabase(data.session.quizId);
+      }
+      if (!resolvedQuiz && appSettings.gasWebAppUrl) {
         const liveData = await callGoogleScript({ action: 'getLiveSessionData', session_id: data.session.id, room_code: code });
         if (liveData && liveData.status === 'ok' && liveData.quiz) {
           resolvedQuiz = liveData.quiz;
@@ -5136,23 +5332,17 @@ async function studentEnterRoom() {
   const [, preLookedUp, preProgRes] = await Promise.all([
     syncStudentRoomSessionFromCloud(room),
     (empId && !currentResolvedEmployee) ? lookupStudentEmployeeNow() : Promise.resolve(currentResolvedEmployee),
-    (appSettings.gasWebAppUrl && empId)
-      ? callGoogleScript({
-          action: 'getStudentProgress',
-          session_id: preKnownSess?.id || '',
-          room_code: room,
-          student_id: preStudentId,
-          emp_id: empId
-        })
+    ((isSupabaseConfigured() || appSettings.gasWebAppUrl) && empId)
+      ? fetchStudentProgressFromCloud(preKnownSess?.id || '', room, preStudentId, empId)
       : Promise.resolve(null)
   ]);
 
   let session = appState.activeSession;
   let sessionMatchesRoom = Boolean(session && String(session.roomCode || '').trim().toUpperCase() === room);
 
-  // หากเพิ่งกด Launch บนเครื่องผู้สอนเมื่อสักครู่ ให้ลองเช็กซ้ำอีก 1 ครั้งหลัง 500ms ก่อนแจ้งว่ายังไม่เปิดสอบ
-  if ((!session || !sessionMatchesRoom || session.status === 'finished' || session.status === 'cleared') && appSettings.gasWebAppUrl) {
-    await new Promise(r => setTimeout(r, 500));
+  // หากเพิ่งกด Launch บนเครื่องผู้สอนเมื่อสักครู่ ให้ลองเช็กซ้ำอีก 1 ครั้งหลัง 400ms ก่อนแจ้งว่ายังไม่เปิดสอบ
+  if ((!session || !sessionMatchesRoom || session.status === 'finished' || session.status === 'cleared') && (isSupabaseConfigured() || appSettings.gasWebAppUrl)) {
+    await new Promise(r => setTimeout(r, 400));
     await syncStudentRoomSessionFromCloud(room);
     session = appState.activeSession;
     sessionMatchesRoom = Boolean(session && String(session.roomCode || '').trim().toUpperCase() === room);
@@ -5239,17 +5429,11 @@ async function studentEnterRoom() {
   let cloudTotalAttempts = 0;
   let cloudFirstAttemptPct = undefined;
   let cloudAlreadyPassed = false;
-  if (appSettings.gasWebAppUrl) {
-    let progRes = (preProgRes && (!preKnownSess || String(preKnownSess.id) === String(session.id))) ? preProgRes : null;
+  if (isSupabaseConfigured() || appSettings.gasWebAppUrl) {
+    let progRes = (preProgRes && preKnownSess && String(preKnownSess.id) === String(session.id)) ? preProgRes : null;
     if (!progRes) {
       if (joinBtn) joinBtn.textContent = '⏳ กำลังตรวจสอบความคืบหน้าข้อสอบเดิม...';
-      progRes = await callGoogleScript({
-        action: 'getStudentProgress',
-        session_id: session.id,
-        room_code: room,
-        student_id: studentId,
-        emp_id: empId
-      });
+      progRes = await fetchStudentProgressFromCloud(session.id, room, studentId, empId);
     }
     if (progRes && progRes.status === 'ok') {
       if (progRes.response) cloudResp = progRes.response;
@@ -6161,132 +6345,938 @@ async function callGoogleScript(payload) {
   }
 }
 
-async function pullAllDataFromGoogleSheets(notify = false) {
-  if (!appSettings.gasWebAppUrl) return;
-  const data = await callGoogleScript({ action: 'getAllData' });
-  if (data && data.status === 'ok') {
-    const clearedSet = new Set(appState.clearedSessionIds || []);
-    const remoteQuizIds = new Set();
-    const quizzesNeedingAutoPush = [];
+// ================= SUPABASE REALTIME + STORAGE + APPS SCRIPT REPORT BRIDGE =================
 
-    if (Array.isArray(data.quizzes) && data.quizzes.length > 0) {
-      data.quizzes.forEach(remoteQ => {
-        if (!remoteQ || !remoteQ.id) return;
-        remoteQuizIds.add(remoteQ.id);
+function sanitizeStorageSegment(str) {
+  const cleaned = String(str || 'exam')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .substring(0, 48);
+  return cleaned || 'exam';
+}
 
-        const rawRemoteTitle = String(remoteQ.title || '').trim();
-        const remoteHadLegacyPrefix = /^(?:Exam|Quiz)[\s_-]+/i.test(rawRemoteTitle);
-        if (remoteHadLegacyPrefix) {
-          remoteQ.title = rawRemoteTitle.replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || rawRemoteTitle;
+function dataUrlToBlob(dataUrl, fallbackMime = 'image/jpeg') {
+  const parts = String(dataUrl || '').split(',');
+  if (parts.length < 2) return null;
+  const mimeMatch = parts[0].match(/data:([^;]+);base64/);
+  const mime = mimeMatch ? mimeMatch[1] : fallbackMime;
+  const bstr = atob(parts[1]);
+  const u8 = new Uint8Array(bstr.length);
+  for (let i = 0; i < bstr.length; i++) {
+    u8[i] = bstr.charCodeAt(i);
+  }
+  return new Blob([u8], { type: mime });
+}
+
+async function uploadDataUrlToSupabaseStorage(dataUrl, quizTitle, itemLabel, mimeType = 'image/jpeg') {
+  const sb = getSupabaseClient();
+  if (!sb || !dataUrl || !String(dataUrl).startsWith('data:image/')) return '';
+  try {
+    const blob = dataUrlToBlob(dataUrl, mimeType);
+    if (!blob) return '';
+    const ext = mimeType.includes('png') ? 'png' : (mimeType.includes('webp') ? 'webp' : 'jpg');
+    const folder = sanitizeStorageSegment(quizTitle);
+    const label = sanitizeStorageSegment(itemLabel);
+    const objectPath = `${folder}/${label}_${Date.now()}_${Math.floor(Math.random() * 1000)}.${ext}`;
+    const { error } = await sb.storage.from(SUPABASE_IMAGE_BUCKET).upload(objectPath, blob, {
+      contentType: mimeType,
+      upsert: true,
+      cacheControl: '31536000'
+    });
+    if (error) {
+      console.warn('Supabase Storage upload warning:', error.message);
+      return '';
+    }
+    const { data } = sb.storage.from(SUPABASE_IMAGE_BUCKET).getPublicUrl(objectPath);
+    return data?.publicUrl || '';
+  } catch (err) {
+    console.warn('Supabase Storage upload exception:', err);
+    return '';
+  }
+}
+
+async function uploadAllPendingQuizImagesToSupabase(quizObj, onProgress = null) {
+  if (!isSupabaseConfigured() || !quizObj || !Array.isArray(quizObj.questions)) {
+    return { uploaded: 0, failed: 0 };
+  }
+  const tasks = [];
+  quizObj.questions.forEach((qItem, qi) => {
+    if (!qItem) return;
+    if (typeof qItem.imageUrl === 'string' && qItem.imageUrl.startsWith('data:image/')) {
+      tasks.push({ kind: 'question', qItem, qi, dataUrl: qItem.imageUrl });
+    }
+    if (Array.isArray(qItem.optionImages)) {
+      qItem.optionImages.forEach((oImg, oi) => {
+        if (typeof oImg === 'string' && oImg.startsWith('data:image/')) {
+          tasks.push({ kind: 'option', qItem, qi, oi, dataUrl: oImg });
         }
+      });
+    }
+  });
+  if (tasks.length === 0) return { uploaded: 0, failed: 0 };
 
-        const idx = appState.quizzes.findIndex(localQ => localQ.id === remoteQ.id);
-        if (idx !== -1) {
-          const localQuiz = appState.quizzes[idx];
-          const localHealth = inspectQuizSyncHealth(localQuiz);
-          const remoteHealth = inspectQuizSyncHealth(remoteQ);
+  let uploaded = 0;
+  let failed = 0;
+  const runOne = async (t) => {
+    const mimeMatch = t.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const isOpt = t.kind === 'option';
+    const letter = isOpt ? getChoiceLetter(t.oi) : '';
+    const label = isOpt ? `${quizObj.id}_Q${t.qi + 1}_Opt${letter}` : `${quizObj.id}_Q${t.qi + 1}`;
+    const publicUrl = await uploadDataUrlToSupabaseStorage(t.dataUrl, quizObj.title || quizObj.id, label, mimeType);
+    if (publicUrl) {
+      localImageDataUrlCache[publicUrl] = t.dataUrl;
+      if (isOpt) {
+        t.qItem.optionImages[t.oi] = publicUrl;
+      } else {
+        t.qItem.imageUrl = publicUrl;
+      }
+      uploaded++;
+    } else {
+      failed++;
+    }
+    if (onProgress) onProgress(uploaded + failed, tasks.length);
+  };
 
-          const hasMoreLocalQuestions = localHealth.questionCount > remoteHealth.questionCount;
-          const hasMoreLocalMedia = localHealth.totalMediaCount > remoteHealth.totalMediaCount;
-          const isLocalNewerTimestamp = localHealth.updatedMs > 0 && remoteHealth.updatedMs > 0 && (localHealth.updatedMs > remoteHealth.updatedMs + 1500);
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < tasks.length; i += BATCH_SIZE) {
+    await Promise.all(tasks.slice(i, i + BATCH_SIZE).map(runOne));
+  }
+  return { uploaded, failed };
+}
 
-          if (hasMoreLocalQuestions || hasMoreLocalMedia || isLocalNewerTimestamp) {
-            // เครื่องของผู้สอนมีจำนวนข้อมากกว่า / มีรูปตัวเลือกที่ฝั่ง Google Sheets ยังไม่มี (เช่น 68 > 0) / แก้ไขใหม่กว่า -> รักษาข้อมูลผู้สอนไว้และคิวซิงก์ขึ้นอัตโนมัติทันที!
-            if (!localQuiz.createdBy && remoteQ.createdBy) {
-              localQuiz.createdBy = remoteQ.createdBy;
-            }
-            const cleanLocalTitle = String(localQuiz.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim();
-            if (cleanLocalTitle) localQuiz.title = cleanLocalTitle;
-            quizzesNeedingAutoPush.push(localQuiz);
-          } else {
-            const localQs = localQuiz.questions || [];
-            const remoteQs = remoteQ.questions || [];
-            remoteQs.forEach((rq, qi) => {
-              if (!rq.imageUrl && localQs[qi]?.imageUrl) rq.imageUrl = localQs[qi].imageUrl;
-              const hasRemoteOpt = Array.isArray(rq.optionImages) && rq.optionImages.some(Boolean);
-              const hasLocalOpt = Array.isArray(localQs[qi]?.optionImages) && localQs[qi].optionImages.some(Boolean);
-              if (!hasRemoteOpt && hasLocalOpt) rq.optionImages = localQs[qi].optionImages;
-            });
-            if (!remoteQ.createdBy && localQuiz.createdBy) {
-              remoteQ.createdBy = localQuiz.createdBy;
-            }
-            if (!remoteHadLegacyPrefix) {
-              remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
-            } else {
-              quizzesNeedingAutoPush.push(remoteQ);
-            }
-            appState.quizzes[idx] = remoteQ;
+function mapSupabaseRoomToApp(row) {
+  return {
+    code: String(row.room_code || '').toUpperCase().trim(),
+    name: row.room_name || row.room_code || '',
+    department: row.department || 'ทั่วไป',
+    ownerEmpId: row.owner_emp_id || '',
+    createdAt: row.created_at || '',
+    updatedAt: row.updated_at || ''
+  };
+}
+
+function mapSupabaseQuizToApp(row) {
+  const cleanTitle = String(row.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || String(row.title || '').trim();
+  const questions = Array.isArray(row.questions_json) ? row.questions_json : [];
+  return {
+    id: row.quiz_id,
+    title: cleanTitle,
+    subject: row.subject || 'ทั่วไป',
+    shareCode: row.share_code || '',
+    passPercent: row.pass_percent !== null && row.pass_percent !== undefined ? Number(row.pass_percent) : 80,
+    createdBy: row.created_by || '',
+    createdAt: row.created_at || '',
+    updatedAt: row.updated_at || '',
+    questions: questions
+  };
+}
+
+function mapSupabaseSessionToApp(row) {
+  return {
+    id: row.session_id,
+    roomCode: String(row.room_code || '').toUpperCase().trim(),
+    quizId: row.quiz_id,
+    quizTitle: row.quiz_title || '',
+    trainerUsername: row.trainer_username || '',
+    activityType: row.activity_type || 'quiz',
+    status: row.status || 'active',
+    settings: (row.settings_json && typeof row.settings_json === 'object') ? row.settings_json : {},
+    startedAt: row.started_at || '',
+    endedAt: row.ended_at || ''
+  };
+}
+
+function mapSupabaseResponseToApp(row) {
+  return {
+    id: row.response_id,
+    sessionId: row.session_id,
+    roomCode: String(row.room_code || '').toUpperCase().trim(),
+    quizId: row.quiz_id || '',
+    quizTitle: row.quiz_title || '',
+    studentId: row.student_id,
+    studentName: row.student_name,
+    department: row.department || '',
+    teamName: row.team_name || '',
+    answers: (row.answers_json && typeof row.answers_json === 'object') ? row.answers_json : {},
+    orderedAnswerLabels: Array.isArray(row.ordered_answer_labels) ? row.ordered_answer_labels : [],
+    score: Number(row.score || 0),
+    percent: Number(row.percent || 0),
+    passCriteria: row.pass_criteria !== null && row.pass_criteria !== undefined ? Number(row.pass_criteria) : 80,
+    firstAttemptPercent: row.first_attempt_percent !== null && row.first_attempt_percent !== undefined ? Number(row.first_attempt_percent) : Number(row.percent || 0),
+    passedPercent: row.passed_percent ?? '',
+    passStatus: row.pass_status || '',
+    attemptCount: Math.max(1, Number(row.attempt_count || 1)),
+    tabSwitches: Number(row.tab_switches || 0),
+    monitoringLog: Array.isArray(row.monitoring_log) ? row.monitoring_log : [],
+    completed: Boolean(row.completed || row.finished_at),
+    startedAt: row.started_at || '',
+    finishedAt: row.finished_at || '',
+    elapsedMs: Number(row.elapsed_ms || 0),
+    updatedAt: row.updated_at || ''
+  };
+}
+
+function mapSupabaseReportToApp(row) {
+  if (row.report_json && typeof row.report_json === 'object' && row.report_json.id) {
+    const rp = Object.assign({}, row.report_json);
+    if (!rp.createdBy && row.created_by) rp.createdBy = row.created_by;
+    if (Array.isArray(rp.responses)) rp.responses = sortStudentResponsesAsc(rp.responses);
+    return rp;
+  }
+  return {
+    id: row.report_id,
+    sessionId: row.session_id || '',
+    roomCode: String(row.room_code || '').toUpperCase().trim(),
+    quizId: row.quiz_id || '',
+    quizTitle: row.quiz_title || 'Exam Report',
+    createdBy: row.created_by || '',
+    finishedAt: row.finished_at || '',
+    avgPercent: Number(row.avg_percent || 0),
+    passRatePercent: Number(row.pass_rate_percent || 0),
+    questions: [],
+    responses: []
+  };
+}
+
+async function saveRoomToSupabase(room, opts = {}) {
+  const sb = getSupabaseClient();
+  if (!sb || !room || !room.code) return false;
+  try {
+    const code = String(room.code).toUpperCase().trim();
+    const fallbackOwner = opts.fallbackOwner !== undefined
+      ? opts.fallbackOwner
+      : (getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME);
+    const { error } = await sb.from('exam_rooms').upsert({
+      room_code: code,
+      room_name: room.name || code,
+      department: room.department || 'ทั่วไป',
+      owner_emp_id: String(room.ownerEmpId || fallbackOwner || MASTER_ADMIN_USERNAME).trim(),
+      updated_at: room.updatedAt || new Date().toISOString()
+    }, { onConflict: 'room_code' });
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function deleteRoomFromSupabase(roomCode) {
+  const sb = getSupabaseClient();
+  if (!sb || !roomCode) return false;
+  try {
+    const { error } = await sb.from('exam_rooms').delete().eq('room_code', String(roomCode).toUpperCase().trim());
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function saveQuizToSupabase(quiz, opts = {}) {
+  const sb = getSupabaseClient();
+  if (!sb || !quiz || !quiz.id) return false;
+  try {
+    const cleanTitle = String(quiz.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || 'Untitled Quiz';
+    const cleanQuestions = (quiz.questions || []).map(q => {
+      const copy = Object.assign({}, q);
+      delete copy._uploadingDrive;
+      delete copy._uploadingOptionCount;
+      return copy;
+    });
+    const now = new Date().toISOString();
+    const fallbackOwner = opts.fallbackOwner !== undefined
+      ? opts.fallbackOwner
+      : (getCurrentTrainerUsername() || MASTER_ADMIN_USERNAME);
+    const isAlreadySynced = Boolean(opts.syncedToSheet);
+    const { error } = await sb.from('exam_quizzes').upsert({
+      quiz_id: String(quiz.id),
+      title: cleanTitle,
+      subject: quiz.subject || 'ทั่วไป',
+      share_code: quiz.shareCode || ('HANA-' + Math.floor(100000 + Math.random() * 900000)),
+      pass_percent: quiz.passPercent !== undefined ? Number(quiz.passPercent) : 80,
+      question_count: cleanQuestions.length,
+      questions_json: cleanQuestions,
+      created_by: String(quiz.createdBy || fallbackOwner || MASTER_ADMIN_USERNAME).trim(),
+      synced_to_sheet: isAlreadySynced,
+      synced_to_sheet_at: isAlreadySynced ? now : null,
+      updated_at: quiz.updatedAt || now
+    }, { onConflict: 'quiz_id' });
+    if (error) {
+      console.warn('Supabase saveQuiz error:', error.message);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.warn('Supabase saveQuiz exception:', e);
+    return false;
+  }
+}
+
+async function deleteQuizFromSupabase(quizId) {
+  const sb = getSupabaseClient();
+  if (!sb || !quizId) return false;
+  try {
+    const { error } = await sb.from('exam_quizzes').delete().eq('quiz_id', String(quizId));
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function fetchQuizByIdFromSupabase(quizId) {
+  const sb = getSupabaseClient();
+  if (!sb || !quizId) return null;
+  try {
+    const { data, error } = await sb
+      .from('exam_quizzes')
+      .select('*')
+      .eq('quiz_id', String(quizId))
+      .maybeSingle();
+    if (error || !data) return null;
+    return mapSupabaseQuizToApp(data);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function startSessionInSupabase(session) {
+  const sb = getSupabaseClient();
+  if (!sb || !session || !session.id) return false;
+  try {
+    const roomCode = String(session.roomCode || 'THANAT01').toUpperCase().trim();
+    const now = new Date().toISOString();
+    await sb
+      .from('exam_sessions')
+      .update({ status: 'finished', ended_at: now, updated_at: now })
+      .eq('room_code', roomCode)
+      .in('status', ['active', 'paused']);
+
+    const { error } = await sb.from('exam_sessions').upsert({
+      session_id: String(session.id),
+      room_code: roomCode,
+      quiz_id: String(session.quizId || ''),
+      quiz_title: session.quizTitle || '',
+      activity_type: session.activityType || 'quiz',
+      status: session.status || 'active',
+      trainer_username: String(session.trainerUsername || getCurrentTrainerUsername() || '').trim(),
+      settings_json: session.settings || {},
+      started_at: session.startedAt || now,
+      updated_at: now
+    }, { onConflict: 'session_id' });
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function updateSessionStatusInSupabase(sessionId, status, settings) {
+  const sb = getSupabaseClient();
+  if (!sb || !sessionId) return false;
+  try {
+    const now = new Date().toISOString();
+    const patch = { updated_at: now };
+    if (status) patch.status = status;
+    if (settings) patch.settings_json = settings;
+    if (status === 'finished' || status === 'cleared') patch.ended_at = now;
+    const { error } = await sb.from('exam_sessions').update(patch).eq('session_id', String(sessionId));
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function clearLiveSessionInSupabase(sessionId, roomCode) {
+  const sb = getSupabaseClient();
+  if (!sb) return false;
+  try {
+    const now = new Date().toISOString();
+    if (sessionId) {
+      await sb.from('exam_sessions').update({ status: 'cleared', ended_at: now, updated_at: now }).eq('session_id', String(sessionId));
+    } else if (roomCode) {
+      await sb.from('exam_sessions').update({ status: 'cleared', ended_at: now, updated_at: now }).eq('room_code', String(roomCode).toUpperCase().trim()).neq('status', 'cleared');
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function fetchSessionByRoomFromSupabase(roomCode, knownQuizId = '') {
+  const sb = getSupabaseClient();
+  if (!sb || !roomCode) return null;
+  try {
+    const code = String(roomCode).toUpperCase().trim();
+    const { data: sessions, error } = await sb
+      .from('exam_sessions')
+      .select('*')
+      .eq('room_code', code)
+      .in('status', ['active', 'paused'])
+      .order('started_at', { ascending: false })
+      .limit(1);
+    if (error) return { status: 'error', message: error.message };
+    if (!sessions || sessions.length === 0) return { status: 'empty' };
+
+    const session = mapSupabaseSessionToApp(sessions[0]);
+    if (knownQuizId && String(knownQuizId) === String(session.quizId)) {
+      return { status: 'ok', session, quiz: null, quizAlreadyKnown: true };
+    }
+    const quiz = await fetchQuizByIdFromSupabase(session.quizId);
+    return { status: 'ok', session, quiz };
+  } catch (e) {
+    return { status: 'error', message: String(e) };
+  }
+}
+
+async function fetchStudentProgressFromCloud(sessionId, roomCode, studentId, rawEmpId) {
+  const sb = getSupabaseClient();
+  if (sb) {
+    try {
+      let targetSessionId = String(sessionId || '').trim();
+      const code = String(roomCode || '').toUpperCase().trim();
+      if (!targetSessionId && code) {
+        const { data: sList } = await sb
+          .from('exam_sessions')
+          .select('session_id')
+          .eq('room_code', code)
+          .in('status', ['active', 'paused'])
+          .order('started_at', { ascending: false })
+          .limit(1);
+        if (sList && sList.length > 0) targetSessionId = String(sList[0].session_id);
+      }
+      if (targetSessionId) {
+        const stuIdUpper = String(studentId || '').trim().toUpperCase();
+        const empClean = String(rawEmpId || '').trim().toUpperCase();
+        const empNoZero = empClean.replace(/^0+/, '');
+        const { data: rRows, error } = await sb
+          .from('exam_responses')
+          .select('*')
+          .eq('session_id', targetSessionId)
+          .order('started_at', { ascending: true });
+        if (!error && Array.isArray(rRows)) {
+          const matches = rRows
+            .filter(row => {
+              const rStu = String(row.student_id || '').trim().toUpperCase();
+              const rName = String(row.student_name || '').trim().toUpperCase();
+              if (stuIdUpper && rStu === stuIdUpper) return true;
+              if (empClean && (rStu === ('EMP_' + empNoZero) || rStu === ('EMP_' + empClean) || rName.startsWith(empClean))) return true;
+              if (empNoZero && rName.replace(/^0+/, '').startsWith(empNoZero)) return true;
+              return false;
+            })
+            .map(mapSupabaseResponseToApp);
+
+          if (matches.length > 0) {
+            const answered = matches.filter(m => m.completed || Object.keys(m.answers || {}).length > 0);
+            const latest = matches[matches.length - 1];
+            const firstPct = answered.length > 0 ? answered[0].firstAttemptPercent : matches[0].firstAttemptPercent;
+            const anyPassed = answered.some(m =>
+              String(m.passStatus || '').includes('ผ่าน (PASS)') ||
+              (m.passedPercent !== '' && m.passedPercent !== undefined && m.passedPercent !== 'ยังไม่ผ่าน') ||
+              Number(m.percent || 0) >= Number(m.passCriteria || 80)
+            );
+            return {
+              status: 'ok',
+              found: true,
+              response: latest,
+              totalAttempts: answered.length,
+              firstAttemptPercent: firstPct,
+              alreadyPassed: anyPassed
+            };
           }
+          return { status: 'ok', found: false, response: null, totalAttempts: 0 };
+        }
+      }
+    } catch (e) {
+      console.warn('Supabase getStudentProgress warning:', e);
+    }
+  }
+
+  if (appSettings.gasWebAppUrl) {
+    return await callGoogleScript({
+      action: 'getStudentProgress',
+      session_id: sessionId,
+      room_code: roomCode,
+      student_id: studentId,
+      emp_id: rawEmpId
+    });
+  }
+  return { status: 'ok', found: false, response: null, totalAttempts: 0 };
+}
+
+async function saveReportToSupabase(reportObj) {
+  const sb = getSupabaseClient();
+  if (!sb || !reportObj || !reportObj.id) return false;
+  try {
+    const bestByEmp = new Map();
+    (reportObj.responses || []).forEach(r => {
+      const k = getResponseEmployeeKey(r);
+      if (!bestByEmp.has(k) || Number(r.percent || 0) >= Number(bestByEmp.get(k).percent || 0)) {
+        bestByEmp.set(k, r);
+      }
+    });
+    const uniqueStuCount = bestByEmp.size;
+    const now = new Date().toISOString();
+    const { error } = await sb.from('exam_reports').upsert({
+      report_id: String(reportObj.id),
+      session_id: String(reportObj.sessionId || ''),
+      room_code: String(reportObj.roomCode || '').toUpperCase().trim(),
+      quiz_id: String(reportObj.quizId || ''),
+      quiz_title: reportObj.quizTitle || '',
+      created_by: String(reportObj.createdBy || '').trim(),
+      student_count: uniqueStuCount,
+      avg_percent: Number(reportObj.avgPercent || 0),
+      pass_rate_percent: Number(reportObj.passRatePercent || 0),
+      report_json: reportObj,
+      synced_to_sheet: false,
+      finished_at: reportObj.finishedAt || now,
+      updated_at: now
+    }, { onConflict: 'report_id' });
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function deleteReportFromSupabase(reportId) {
+  const sb = getSupabaseClient();
+  if (!sb || !reportId) return false;
+  try {
+    const { error } = await sb.from('exam_reports').delete().eq('report_id', String(reportId));
+    return !error;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ================= SUPABASE REALTIME WEBSOCKET CHANNEL (INSTANT <100MS PUSH) =================
+let activeSupabaseLiveChannel = null;
+let activeSupabaseLiveTopic = '';
+let activeSupabaseSenderChannels = new Map();
+
+function resetSupabaseLiveSubscriptions() {
+  const sb = cachedSupabaseClient;
+  if (sb) {
+    try {
+      if (activeSupabaseLiveChannel) sb.removeChannel(activeSupabaseLiveChannel);
+      activeSupabaseSenderChannels.forEach(ch => sb.removeChannel(ch));
+    } catch (e) {}
+  }
+  activeSupabaseLiveChannel = null;
+  activeSupabaseLiveTopic = '';
+  activeSupabaseSenderChannels.clear();
+}
+
+function handleIncomingRealtimeResponse(respObj) {
+  if (!respObj || !appState.activeSession) return;
+  if (String(respObj.sessionId) !== String(appState.activeSession.id)) return;
+  const clearedSet = new Set(appState.clearedSessionIds || []);
+  if (clearedSet.has(respObj.sessionId)) return;
+
+  mergeRemoteSessionResponsesIntoState([respObj], appState.activeSession.id, clearedSet);
+  saveAppState(false);
+  if (document.getElementById('view-live')?.classList.contains('active')) {
+    renderLiveResultsTable();
+  }
+}
+
+function handleIncomingRealtimeSession(sessObj) {
+  if (!sessObj || !sessObj.roomCode) return;
+  const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
+  const myRoom = (isStudentViewOpen
+    ? (currentStudent.roomCode || String(document.getElementById('stuRoomInput')?.value || getTabRoomCode()))
+    : getTabRoomCode()
+  ).toUpperCase().trim();
+  if (String(sessObj.roomCode).toUpperCase().trim() !== myRoom) return;
+
+  const clearedSet = new Set(appState.clearedSessionIds || []);
+  if (sessObj.status === 'cleared' || sessObj.status === 'finished' || clearedSet.has(sessObj.id)) {
+    if (appState.activeSession && String(appState.activeSession.id) === String(sessObj.id)) {
+      if (!isStudentViewOpen) {
+        appState.activeSession = null;
+        if (appState.activeSessionsByRoom) delete appState.activeSessionsByRoom[myRoom];
+        saveAppState(false);
+        renderLiveResultsTable();
+      }
+    }
+    return;
+  }
+
+  if (isStudentViewOpen || isSessionVisibleToCurrentTrainer(sessObj)) {
+    appState.activeSession = Object.assign({}, appState.activeSession || {}, sessObj);
+    if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+      appState.activeSessionsByRoom = {};
+    }
+    appState.activeSessionsByRoom[myRoom] = appState.activeSession;
+    saveAppState(false);
+    syncStudentTeacherPacedIfActive();
+    updateStudentDetectedQuizBanner();
+  }
+}
+
+function ensureSupabaseLiveSubscription() {
+  const sb = getSupabaseClient();
+  if (!sb) return;
+  const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
+  const room = (isStudentViewOpen
+    ? (currentStudent.roomCode || String(document.getElementById('stuRoomInput')?.value || getTabRoomCode()))
+    : getTabRoomCode()
+  ).toUpperCase().trim();
+  if (!room) return;
+
+  const sessId = appState.activeSession?.id || '';
+  const desiredTopic = `hana-live-room:${room}::${sessId}`;
+  if (activeSupabaseLiveChannel && activeSupabaseLiveTopic === desiredTopic) return;
+
+  if (activeSupabaseLiveChannel) {
+    try { sb.removeChannel(activeSupabaseLiveChannel); } catch (e) {}
+    activeSupabaseLiveChannel = null;
+  }
+
+  activeSupabaseLiveTopic = desiredTopic;
+  const channelName = `hana-room-${room}`;
+  let ch = sb.channel(channelName, {
+    config: { broadcast: { self: false, ack: false } }
+  });
+
+  ch = ch
+    .on('broadcast', { event: 'response_upsert' }, (msg) => {
+      if (msg?.payload?.response) {
+        handleIncomingRealtimeResponse(msg.payload.response);
+      }
+    })
+    .on('broadcast', { event: 'session_update' }, (msg) => {
+      if (msg?.payload?.session) {
+        handleIncomingRealtimeSession(msg.payload.session);
+      }
+    })
+    .on('postgres_changes', {
+      event: '*',
+      schema: 'public',
+      table: 'exam_responses',
+      ...(sessId ? { filter: `session_id=eq.${sessId}` } : {})
+    }, (payload) => {
+      if (payload?.new && payload.new.response_id) {
+        handleIncomingRealtimeResponse(mapSupabaseResponseToApp(payload.new));
+      }
+    })
+    .on('postgres_changes', {
+      event: '*',
+      schema: 'public',
+      table: 'exam_sessions',
+      filter: `room_code=eq.${room}`
+    }, (payload) => {
+      if (payload?.new && payload.new.session_id) {
+        handleIncomingRealtimeSession(mapSupabaseSessionToApp(payload.new));
+      }
+    });
+
+  ch.subscribe();
+  activeSupabaseLiveChannel = ch;
+}
+
+async function broadcastRealtimeLiveEvent(roomCode, eventName, payloadObj) {
+  const sb = getSupabaseClient();
+  if (!sb || !roomCode) return;
+  const code = String(roomCode).toUpperCase().trim();
+  const channelName = `hana-room-${code}`;
+
+  if (activeSupabaseLiveChannel && activeSupabaseLiveTopic.startsWith(`hana-live-room:${code}::`)) {
+    try {
+      activeSupabaseLiveChannel.send({
+        type: 'broadcast',
+        event: eventName,
+        payload: payloadObj
+      });
+      return;
+    } catch (e) {}
+  }
+
+  let sender = activeSupabaseSenderChannels.get(channelName);
+  if (!sender) {
+    sender = sb.channel(channelName, { config: { broadcast: { self: false, ack: false } } });
+    activeSupabaseSenderChannels.set(channelName, sender);
+    await new Promise((resolve) => {
+      const timeout = setTimeout(resolve, 450);
+      sender.subscribe((status) => {
+        if (status === 'SUBSCRIBED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+    });
+  }
+  try {
+    sender.send({
+      type: 'broadcast',
+      event: eventName,
+      payload: payloadObj
+    });
+  } catch (e) {}
+}
+
+let lastAppsScriptBridgeSyncMs = 0;
+let appsScriptBridgeInFlight = false;
+
+async function triggerAppsScriptSyncFromSupabase(notify = false, extraParams = {}) {
+  if (!appSettings.gasWebAppUrl) return null;
+  const now = Date.now();
+  if (!notify && appsScriptBridgeInFlight && !extraParams.include_reports) {
+    return null;
+  }
+  if (!notify && !extraParams.include_reports && !extraParams.quiz_id && (now - lastAppsScriptBridgeSyncMs < 2500)) {
+    return null;
+  }
+  lastAppsScriptBridgeSyncMs = now;
+  appsScriptBridgeInFlight = true;
+  try {
+    const res = await callGoogleScript(Object.assign({
+      action: 'syncFromSupabase'
+    }, extraParams));
+    if (notify) {
+      if (res && res.status === 'ok') {
+        showToast(`✅ Apps Script ดึงข้อมูลจาก Supabase บันทึกลง Google Sheet เรียบร้อยแล้ว! (อัปเดต ${res.syncedResponses || 0} รายการ)`);
+      } else {
+        showToast('⚠️ กรุณานำโค้ด Code.gs เวอร์ชันล่าสุดไปวางและกด Deploy New Version ใน Apps Script เพื่อเปิดซิงก์จาก Supabase อัตโนมัติ');
+      }
+    }
+    return res;
+  } finally {
+    appsScriptBridgeInFlight = false;
+  }
+}
+
+async function triggerManualSupabaseToSheetReportSync() {
+  showToast('📊 กำลังสั่ง Apps Script ดึงข้อมูลข้อสอบและคะแนนจาก Supabase เข้า Google Sheet เดิม...');
+  await triggerAppsScriptSyncFromSupabase(true, {
+    session_id: appState.activeSession?.id || '',
+    include_reports: true,
+    force_all: true
+  });
+}
+
+let hasCompletedInitialSheetMigrationThisTab = false;
+
+function mergeCloudDatasetIntoAppState(data, clearedSet) {
+  const remoteQuizIds = new Set();
+  const quizzesNeedingAutoPush = [];
+
+  if (Array.isArray(data.quizzes) && data.quizzes.length > 0) {
+    data.quizzes.forEach(remoteQ => {
+      if (!remoteQ || !remoteQ.id) return;
+      remoteQuizIds.add(remoteQ.id);
+
+      const rawRemoteTitle = String(remoteQ.title || '').trim();
+      const remoteHadLegacyPrefix = /^(?:Exam|Quiz)[\s_-]+/i.test(rawRemoteTitle);
+      if (remoteHadLegacyPrefix) {
+        remoteQ.title = rawRemoteTitle.replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim() || rawRemoteTitle;
+      }
+
+      const idx = appState.quizzes.findIndex(localQ => localQ.id === remoteQ.id);
+      if (idx !== -1) {
+        const localQuiz = appState.quizzes[idx];
+        const localHealth = inspectQuizSyncHealth(localQuiz);
+        const remoteHealth = inspectQuizSyncHealth(remoteQ);
+
+        const hasMoreLocalQuestions = localHealth.questionCount > remoteHealth.questionCount;
+        const hasMoreLocalMedia = localHealth.totalMediaCount > remoteHealth.totalMediaCount;
+        const isLocalNewerTimestamp = localHealth.updatedMs > 0 && remoteHealth.updatedMs > 0 && (localHealth.updatedMs > remoteHealth.updatedMs + 1500);
+
+        if (hasMoreLocalQuestions || hasMoreLocalMedia || isLocalNewerTimestamp) {
+          if (!localQuiz.createdBy && remoteQ.createdBy) {
+            localQuiz.createdBy = remoteQ.createdBy;
+          }
+          const cleanLocalTitle = String(localQuiz.title || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim();
+          if (cleanLocalTitle) localQuiz.title = cleanLocalTitle;
+          quizzesNeedingAutoPush.push(localQuiz);
         } else {
+          const localQs = localQuiz.questions || [];
+          const remoteQs = remoteQ.questions || [];
+          remoteQs.forEach((rq, qi) => {
+            if (!rq.imageUrl && localQs[qi]?.imageUrl) rq.imageUrl = localQs[qi].imageUrl;
+            const hasRemoteOpt = Array.isArray(rq.optionImages) && rq.optionImages.some(Boolean);
+            const hasLocalOpt = Array.isArray(localQs[qi]?.optionImages) && localQs[qi].optionImages.some(Boolean);
+            if (!hasRemoteOpt && hasLocalOpt) rq.optionImages = localQs[qi].optionImages;
+          });
+          if (!remoteQ.createdBy && localQuiz.createdBy) {
+            remoteQ.createdBy = localQuiz.createdBy;
+          }
           if (!remoteHadLegacyPrefix) {
             remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
           } else {
             quizzesNeedingAutoPush.push(remoteQ);
           }
-          appState.quizzes.push(remoteQ);
+          appState.quizzes[idx] = remoteQ;
         }
-      });
-    }
-
-    // ตรวจสอบชุดข้อสอบที่ผู้สอนสร้างไว้ในเครื่องแต่ยังไม่มีใน Google Sheets (ซิงก์ขึ้นให้อัตโนมัติโดยไม่ต้องกดแก้ไข-บันทึกเอง)
-    (appState.quizzes || []).forEach(localQ => {
-      if (!localQ || !localQ.id || remoteQuizIds.has(localQ.id)) return;
-      const h = inspectQuizSyncHealth(localQ);
-      const isUntouchedSeedDemo = SEED_DEMO_QUIZ_IDS.has(localQ.id) && h.totalMediaCount === 0;
-      if (!isUntouchedSeedDemo) {
-        quizzesNeedingAutoPush.push(localQ);
+      } else {
+        if (!remoteHadLegacyPrefix) {
+          remoteQ._cloudSyncedFingerprint = computeQuizSyncFingerprint(remoteQ);
+        } else {
+          quizzesNeedingAutoPush.push(remoteQ);
+        }
+        appState.quizzes.push(remoteQ);
       }
     });
-    if (Array.isArray(data.rooms) && data.rooms.length > 0) {
-      data.rooms.forEach(remoteRm => {
-        if (!remoteRm || !remoteRm.code) return;
-        const localIdx = appState.rooms.findIndex(r => String(r.code).toUpperCase() === String(remoteRm.code).toUpperCase());
-        if (localIdx === -1) {
-          appState.rooms.push(remoteRm);
-        } else if (remoteRm.ownerEmpId && !appState.rooms[localIdx].ownerEmpId) {
-          appState.rooms[localIdx].ownerEmpId = remoteRm.ownerEmpId;
-        }
-      });
+  }
+
+  (appState.quizzes || []).forEach(localQ => {
+    if (!localQ || !localQ.id || remoteQuizIds.has(localQ.id)) return;
+    const isUntouchedSeedDemo = SEED_DEMO_QUIZ_IDS.has(localQ.id) && !localQ._userModified;
+    if (!isUntouchedSeedDemo) {
+      quizzesNeedingAutoPush.push(localQ);
     }
-    if (Array.isArray(data.reports) && data.reports.length > 0) {
-      if (!Array.isArray(appState.reports)) appState.reports = [];
-      data.reports.forEach(remoteRp => {
-        if (!remoteRp || !remoteRp.id) return;
-        const existIdx = appState.reports.findIndex(r => r.id === remoteRp.id || (remoteRp.sessionId && r.sessionId === remoteRp.sessionId));
-        if (existIdx === -1) {
-          appState.reports.push(remoteRp);
-        } else if (!appState.reports[existIdx].responses?.length && remoteRp.responses?.length) {
-          appState.reports[existIdx] = remoteRp;
-        }
-      });
-      appState.reports.sort((a, b) => String(b.finishedAt || '').localeCompare(String(a.finishedAt || '')));
-    }
-    if (Array.isArray(data.sessions) && data.sessions.length > 0) {
-      if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
-        appState.activeSessionsByRoom = {};
+  });
+
+  if (Array.isArray(data.rooms) && data.rooms.length > 0) {
+    data.rooms.forEach(remoteRm => {
+      if (!remoteRm || !remoteRm.code) return;
+      const localIdx = appState.rooms.findIndex(r => String(r.code).toUpperCase() === String(remoteRm.code).toUpperCase());
+      if (localIdx === -1) {
+        appState.rooms.push(remoteRm);
+      } else if (remoteRm.ownerEmpId && !appState.rooms[localIdx].ownerEmpId) {
+        appState.rooms[localIdx].ownerEmpId = remoteRm.ownerEmpId;
       }
-      data.sessions.forEach(s => {
-        if (!s || s.status === 'finished' || s.status === 'cleared' || clearedSet.has(s.id)) return;
-        const rUp = String(s.roomCode || '').toUpperCase().trim();
-        if (rUp) appState.activeSessionsByRoom[rUp] = s;
-      });
-      const myTabRoom = getTabRoomCode();
-      const mySess = appState.activeSessionsByRoom[myTabRoom];
-      if (mySess && isSessionVisibleToCurrentTrainer(mySess)) {
-        appState.activeSession = mySess;
+    });
+  }
+  if (Array.isArray(data.reports) && data.reports.length > 0) {
+    if (!Array.isArray(appState.reports)) appState.reports = [];
+    data.reports.forEach(remoteRp => {
+      if (!remoteRp || !remoteRp.id) return;
+      const existIdx = appState.reports.findIndex(r => r.id === remoteRp.id || (remoteRp.sessionId && r.sessionId === remoteRp.sessionId));
+      if (existIdx === -1) {
+        appState.reports.push(remoteRp);
+      } else if (!appState.reports[existIdx].responses?.length && remoteRp.responses?.length) {
+        appState.reports[existIdx] = remoteRp;
       }
+    });
+    appState.reports.sort((a, b) => String(b.finishedAt || '').localeCompare(String(a.finishedAt || '')));
+  }
+  if (Array.isArray(data.sessions) && data.sessions.length > 0) {
+    if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+      appState.activeSessionsByRoom = {};
     }
-    if (Array.isArray(data.responses) && appState.activeSession) {
-      mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
+    data.sessions.forEach(s => {
+      if (!s || s.status === 'finished' || s.status === 'cleared' || clearedSet.has(s.id)) return;
+      const rUp = String(s.roomCode || '').toUpperCase().trim();
+      if (rUp) appState.activeSessionsByRoom[rUp] = s;
+    });
+    const myTabRoom = getTabRoomCode();
+    const mySess = appState.activeSessionsByRoom[myTabRoom];
+    if (mySess && isSessionVisibleToCurrentTrainer(mySess)) {
+      appState.activeSession = mySess;
     }
+  }
+  if (Array.isArray(data.responses) && appState.activeSession) {
+    mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
+  }
+
+  return { remoteQuizIds, quizzesNeedingAutoPush };
+}
+
+async function pullAllDataFromGoogleSheets(notify = false) {
+  const clearedSet = new Set(appState.clearedSessionIds || []);
+  const sb = getSupabaseClient();
+
+  // 1. ดึงข้อมูลหลักจาก Supabase ความเร็วสูงก่อน (< 150ms)
+  if (sb) {
+    try {
+      const [roomsRes, quizzesRes, sessionsRes, reportsRes] = await Promise.all([
+        sb.from('exam_rooms').select('*'),
+        sb.from('exam_quizzes').select('*').order('updated_at', { ascending: false }),
+        sb.from('exam_sessions').select('*').in('status', ['active', 'paused']).order('started_at', { ascending: true }),
+        sb.from('exam_reports').select('*').order('finished_at', { ascending: false }).limit(60)
+      ]);
+
+      const sbQuizIds = new Set((quizzesRes.data || []).map(r => String(r.quiz_id)));
+      const sbRoomCodes = new Set((roomsRes.data || []).map(r => String(r.room_code || '').toUpperCase().trim()));
+
+      const sbDataset = {
+        rooms: (roomsRes.data || []).map(mapSupabaseRoomToApp),
+        quizzes: (quizzesRes.data || []).map(mapSupabaseQuizToApp),
+        sessions: (sessionsRes.data || []).map(mapSupabaseSessionToApp),
+        responses: [],
+        reports: (reportsRes.data || []).map(mapSupabaseReportToApp)
+      };
+
+      const { quizzesNeedingAutoPush } = mergeCloudDatasetIntoAppState(sbDataset, clearedSet);
+
+      if (appState.activeSession && !clearedSet.has(appState.activeSession.id)) {
+        const { data: activeResps } = await sb
+          .from('exam_responses')
+          .select('*')
+          .eq('session_id', String(appState.activeSession.id))
+          .order('started_at', { ascending: true });
+        if (Array.isArray(activeResps)) {
+          mergeRemoteSessionResponsesIntoState(activeResps.map(mapSupabaseResponseToApp), appState.activeSession.id, clearedSet);
+        }
+      }
+
+      saveAppState(false);
+      ensureSupabaseLiveSubscription();
+      renderQuizLibrary();
+      renderRoomsManagement();
+      renderLiveResultsTable();
+      renderReportsList();
+      if (notify) showToast('⚡ ดึงข้อมูลชุดข้อสอบ ห้องสอบ และผลสดจาก Supabase เรียบร้อยแล้ว!');
+
+      if (quizzesNeedingAutoPush.length > 0) {
+        autoSyncPendingQuizzesInBackground(quizzesNeedingAutoPush);
+      }
+
+      // 2. ซิงก์ย้ายชุดข้อสอบและห้องสอบเดิมจาก Google Sheets ขึ้น Supabase อัตโนมัติในเบื้องหลัง (เฉพาะครั้งแรกที่เปิดแท็บ) เพื่อไม่ให้ข้อสอบเดิมหาย!
+      if (appSettings.gasWebAppUrl && (!hasCompletedInitialSheetMigrationThisTab || sbQuizIds.size === 0)) {
+        hasCompletedInitialSheetMigrationThisTab = true;
+        callGoogleScript({ action: 'getAllData' }).then(async (sheetData) => {
+          if (!sheetData || sheetData.status !== 'ok') return;
+          let importedAny = false;
+          const quizzesToBackfill = [];
+          (sheetData.quizzes || []).forEach(sq => {
+            if (!sq || !sq.id) return;
+            if (!sbQuizIds.has(String(sq.id))) {
+              quizzesToBackfill.push(sq);
+              if (!appState.quizzes.some(lq => lq.id === sq.id)) {
+                appState.quizzes.push(sq);
+                importedAny = true;
+              }
+            }
+          });
+          for (const rm of (sheetData.rooms || [])) {
+            if (!rm || !rm.code) continue;
+            const cUp = String(rm.code).toUpperCase().trim();
+            if (!sbRoomCodes.has(cUp)) {
+              await saveRoomToSupabase(rm, { fallbackOwner: MASTER_ADMIN_USERNAME });
+              if (!appState.rooms.some(lr => String(lr.code).toUpperCase() === cUp)) {
+                appState.rooms.push(rm);
+                importedAny = true;
+              }
+            }
+          }
+          if (importedAny) {
+            saveAppState(false);
+            renderQuizLibrary();
+            renderRoomsManagement();
+          }
+          for (const bq of quizzesToBackfill) {
+            await uploadAllPendingQuizImagesToSupabase(bq);
+            await saveQuizToSupabase(bq, { fallbackOwner: MASTER_ADMIN_USERNAME, syncedToSheet: true });
+          }
+        }).catch(() => {});
+      }
+      return;
+    } catch (sbErr) {
+      console.warn('Supabase pull fallback to Google Sheets:', sbErr);
+    }
+  }
+
+  // Fallback กรณีไม่ได้ใช้ Supabase
+  if (!appSettings.gasWebAppUrl) return;
+  const data = await callGoogleScript({ action: 'getAllData' });
+  if (data && data.status === 'ok') {
+    const { quizzesNeedingAutoPush } = mergeCloudDatasetIntoAppState(data, clearedSet);
     saveAppState(false);
     renderQuizLibrary();
     renderRoomsManagement();
     renderLiveResultsTable();
     renderReportsList();
     if (notify) showToast('✅ ดึงข้อมูลชุดข้อสอบและห้องสอบล่าสุดจาก Google Sheets เรียบร้อยแล้ว!');
-
-    // ซิงก์ชุดข้อสอบที่ยังค้างหรือมีจำนวนข้อ/รูปภาพมากกว่าฝั่ง Cloud ขึ้น Google Drive & Sheets อัตโนมัติสำหรับผู้สอนทุกคน!
     if (quizzesNeedingAutoPush.length > 0) {
       autoSyncPendingQuizzesInBackground(quizzesNeedingAutoPush);
     }
@@ -6294,21 +7284,43 @@ async function pullAllDataFromGoogleSheets(notify = false) {
 }
 
 async function testGoogleSheetConnection() {
+  const sbUrlEl = document.getElementById('settingSupabaseUrl');
+  const sbKeyEl = document.getElementById('settingSupabaseKey');
+  if (sbUrlEl) appSettings.supabaseUrl = sbUrlEl.value.trim();
+  if (sbKeyEl) appSettings.supabaseKey = sbKeyEl.value.trim();
+  cachedSupabaseClient = null;
+
   const url = document.getElementById('settingGasWebAppUrl').value.trim();
   const statusEl = document.getElementById('settingsTestStatus');
-  if (!url) {
-    statusEl.innerHTML = `<span style="color:#d97706;">ยังไม่ได้กรอก Web App URL — ระบบจะฝังข้อสอบไปกับลิงก์เชิญอัตโนมัติ</span>`;
-    return;
+  statusEl.textContent = '⏳ กำลังทดสอบการเชื่อมต่อ Supabase Realtime และ Google Sheets...';
+
+  let sbOk = false;
+  const sb = getSupabaseClient();
+  if (sb) {
+    try {
+      const { error } = await sb.from('exam_rooms').select('room_code').limit(1);
+      sbOk = !error;
+    } catch (e) {}
   }
-  statusEl.textContent = '⏳ กำลังทดสอบเชื่อมต่อและสร้างตารางฐานข้อมูลใน Google Sheets & Drive...';
-  appSettings.gasWebAppUrl = url;
-  const res = await callGoogleScript({ action: 'ping', force_setup: 1 });
-  if (res && res.status === 'ok') {
-    statusEl.innerHTML = `<span style="color:#16a34a;font-weight:700;">✅ เชื่อมต่อสำเร็จ! Google Sheets และโฟลเดอร์ Google Drive พร้อมใช้งานแล้ว</span>`;
-    showToast('เชื่อมต่อ Google Sheets & Drive สำเร็จ!');
+
+  let gasOk = false;
+  if (url) {
+    appSettings.gasWebAppUrl = url;
+    const res = await callGoogleScript({ action: 'ping', force_setup: 1 });
+    gasOk = Boolean(res && res.status === 'ok');
+  }
+
+  if (sbOk && gasOk) {
+    statusEl.innerHTML = `<span style="color:#16a34a;font-weight:700;">✅ เชื่อมต่อสมบูรณ์ทั้ง Supabase Realtime (รับข้อสอบสด) และ Google Sheets (ซิงก์รายงานอัตโนมัติ)!</span>`;
+    showToast('เชื่อมต่อ Supabase Realtime & Google Sheets สำเร็จ!');
     await syncAllToGoogleSheets();
+  } else if (sbOk) {
+    statusEl.innerHTML = `<span style="color:#0284c7;font-weight:700;">⚡ เชื่อมต่อ Supabase Realtime สำเร็จ! (กรุณาตรวจสอบการ Deploy Code.gs เพื่อให้ซิงก์รายงานเข้า Google Sheet)</span>`;
+    showToast('เชื่อมต่อ Supabase Realtime สำเร็จ!');
+  } else if (gasOk) {
+    statusEl.innerHTML = `<span style="color:#16a34a;font-weight:700;">✅ เชื่อมต่อ Google Sheets สำเร็จ!</span>`;
   } else {
-    statusEl.innerHTML = `<span style="color:#dc2626;">⚠️ ไม่สามารถเชื่อมต่อข้ามเครื่องได้ กรุณาตรวจสอบใน Apps Script > Deploy > Manage deployments ว่าตั้งค่า <b>Who has access = Anyone (ทุกคน)</b> แล้ว</span>`;
+    statusEl.innerHTML = `<span style="color:#dc2626;">⚠️ ไม่สามารถเชื่อมต่อได้ กรุณาตรวจสอบ URL / Key ของ Supabase และตั้งค่า Apps Script Who has access = Anyone</span>`;
   }
 }
 
@@ -6322,11 +7334,65 @@ async function syncQuizToGoogleSheet(quiz) {
   return await callGoogleScript({ action: 'saveQuiz', quiz: cleanPayload });
 }
 
-// ระบบส่งคำตอบแบบ Latest-State Coalescing: รวมคำตอบล่าสุดของรอบสอบเดียวกันให้อัตโนมัติ ไม่เกิดคิวค้าง 40 คำขอ ทำให้หน้า Live Results อัปเดตแบบ Real-time ทันที!
+// ระบบส่งคำตอบความเร็วสูง: ยิงตรงเข้า Supabase + WebSocket Broadcast ทันที (< 100ms) แล้วค่อยสั่งให้ Apps Script ดึงไปทำรายงานลง Google Sheet เบื้องหลัง!
 const pendingStudentSyncMap = new Map();
 const unsentNewAttemptRespIds = new Set();
 let isDrainingStudentSync = false;
 let activeStudentSyncDrainPromise = Promise.resolve();
+
+async function upsertResponseToSupabase(payloadToSend) {
+  const sb = getSupabaseClient();
+  if (!sb || !payloadToSend) return null;
+
+  const sessionId = String(payloadToSend.sessionId || '');
+  const studentId = String(payloadToSend.studentId || '');
+  const respId = String(payloadToSend.id || ('RESP_' + Date.now()));
+  const passCriteria = Number(payloadToSend.passPercent ?? payloadToSend.passCriteria ?? 80);
+  const pct = Number(payloadToSend.percent || 0);
+  const isPassedNow = pct >= passCriteria;
+  const nowIso = new Date().toISOString();
+
+  const empCodeMatch = String(payloadToSend.studentName || '').trim().match(/^(\d+)/);
+  const empCode = empCodeMatch ? empCodeMatch[1] : '';
+
+  const row = {
+    response_id: respId,
+    session_id: sessionId,
+    room_code: String(payloadToSend.roomCode || '').toUpperCase().trim(),
+    quiz_id: String(payloadToSend.quizId || ''),
+    quiz_title: String(payloadToSend.quizTitle || '').trim().replace(/^(?:Exam|Quiz)[\s_-]+/i, '').trim(),
+    student_id: studentId,
+    emp_code: empCode,
+    student_name: payloadToSend.studentName || studentId,
+    department: payloadToSend.department || '',
+    team_name: payloadToSend.teamName || '',
+    answers_json: payloadToSend.answers || {},
+    ordered_answer_labels: Array.isArray(payloadToSend.orderedAnswerLabels) ? payloadToSend.orderedAnswerLabels : [],
+    score: Number(payloadToSend.score || 0),
+    percent: pct,
+    pass_criteria: passCriteria,
+    first_attempt_percent: Number(payloadToSend.firstAttemptPercent ?? pct),
+    passed_percent: isPassedNow ? String(pct) : (payloadToSend.passedPercent ? String(payloadToSend.passedPercent) : 'ยังไม่ผ่าน'),
+    pass_status: isPassedNow ? 'ผ่าน (PASS)' : 'ไม่ผ่าน (FAIL)',
+    attempt_count: Math.max(1, Number(payloadToSend.attemptCount || 1)),
+    is_new_attempt: Boolean(payloadToSend.isNewAttempt),
+    tab_switches: Number(payloadToSend.tabSwitches || 0),
+    monitoring_log: Array.isArray(payloadToSend.monitoringLog) ? payloadToSend.monitoringLog : [],
+    completed: Boolean(payloadToSend.completed),
+    started_at: payloadToSend.startedAt || nowIso,
+    finished_at: payloadToSend.completed ? (payloadToSend.finishedAt || nowIso) : null,
+    elapsed_ms: Number(payloadToSend.elapsedMs || 0),
+    synced_to_sheet: false,
+    updated_at: nowIso
+  };
+
+  const { error } = await sb.from('exam_responses').upsert(row, { onConflict: 'response_id' });
+  if (error) {
+    console.warn('Supabase exam_responses upsert warning:', error.message);
+    return null;
+  }
+  return { status: 'ok', attemptCount: row.attempt_count };
+}
 
 async function drainPendingStudentSyncs() {
   if (isDrainingStudentSync) return activeStudentSyncDrainPromise;
@@ -6345,6 +7411,26 @@ async function drainPendingStudentSyncs() {
           unsentNewAttemptRespIds.delete(respKey);
         }
 
+        if (isSupabaseConfigured()) {
+          // 1) พุชขึ้นหน้า Live Results ของผู้สอนทันทีผ่าน WebSocket Broadcast (< 30ms)
+          broadcastRealtimeLiveEvent(payloadToSend.roomCode, 'response_upsert', { response: payloadToSend });
+
+          // 2) บันทึกข้อมูลจริงลงตาราง exam_responses บน Supabase (< 80ms ไม่มี ScriptLock!)
+          const sbRes = await upsertResponseToSupabase(payloadToSend);
+          if (sbRes && sbRes.status === 'ok') {
+            // 3) เมื่อพนักงานส่งข้อสอบจบ (หรือตอบข้อแรกเพื่อจองแถวรายงาน) สั่ง Apps Script ดึงจาก Supabase ไปทำรายงานลง Google Sheet เบื้องหลังโดยไม่บล็อกผู้เข้าสอบ!
+            const ansCnt = Object.keys(payloadToSend.answers || {}).length;
+            if (payloadToSend.completed || ansCnt === 1) {
+              triggerAppsScriptSyncFromSupabase(false, {
+                session_id: payloadToSend.sessionId,
+                quiz_id: payloadToSend.quizId
+              });
+            }
+            continue;
+          }
+        }
+
+        // Fallback กรณีไม่ได้ใช้ Supabase ให้ส่งตรงเข้า Apps Script เหมือนเดิม
         const syncRes = await callGoogleScript({
           action: 'submitAnswer',
           payload: payloadToSend
@@ -6377,7 +7463,7 @@ async function drainPendingStudentSyncs() {
 }
 
 function syncStudentResponseToGoogleSheet(resp, quiz) {
-  if (!appSettings.gasWebAppUrl || !resp || !quiz) return Promise.resolve();
+  if ((!isSupabaseConfigured() && !appSettings.gasWebAppUrl) || !resp || !quiz) return Promise.resolve();
   const respKey = String(resp.id || ('RESP_' + Date.now()));
   const passPercent = quiz?.passPercent !== undefined ? Number(quiz.passPercent) : 80;
   const answersClone = JSON.parse(JSON.stringify(resp.answers || {}));
@@ -6406,7 +7492,6 @@ function syncStudentResponseToGoogleSheet(resp, quiz) {
     orderedAnswerLabels: orderedLabels
   });
 
-  // แทนที่สถานะที่ยังไม่ได้ส่งของรอบเดียวกันด้วยข้อมูลคำตอบล่าสุดทันที (ไม่ต่อคิวซ้ำ 40 รอบ!)
   pendingStudentSyncMap.set(respKey, {
     payloadSnapshot,
     hasAnsweredAny,
@@ -6417,19 +7502,24 @@ function syncStudentResponseToGoogleSheet(resp, quiz) {
 }
 
 async function manualSyncFromGoogleSheet() {
-  if (!appSettings.gasWebAppUrl) {
-    openModal('settingsModal');
-    return showToast('กรุณาใส่ Google Apps Script Web App URL เพื่อซิงค์กับ Google Sheets');
+  showToast('🔄 กำลังดึงผลสดล่าสุดจาก Supabase และสั่ง Apps Script ซิงก์รายงานลง Google Sheet...');
+  await pollLiveFromGoogleSheet(false);
+  if (appSettings.gasWebAppUrl) {
+    await triggerAppsScriptSyncFromSupabase(true, {
+      session_id: appState.activeSession?.id || '',
+      quiz_id: appState.activeSession?.quizId || '',
+      include_reports: true
+    });
+  } else {
+    showToast('⚡ อัปเดตผลสดจาก Supabase เรียบร้อยแล้ว!');
   }
-  showToast('🔄 กำลังดึงข้อมูลสดล่าสุดจาก Google Sheets...');
-  await pollLiveFromGoogleSheet(true);
 }
 
 let livePollInFlight = false;
 let lastStudentTeacherPacedPollMs = 0;
 
 async function pollLiveFromGoogleSheet(notify = false) {
-  if (!appSettings.gasWebAppUrl) return;
+  if (!isSupabaseConfigured() && !appSettings.gasWebAppUrl) return;
   if (livePollInFlight && !notify) return;
 
   const isStudentViewOpen = document.getElementById('view-student')?.classList.contains('active');
@@ -6438,14 +7528,12 @@ async function pollLiveFromGoogleSheet(notify = false) {
     const stuTypedRoom = String(document.getElementById('stuRoomInput')?.value || appSettings.roomCode || '').trim().toUpperCase();
     const curSess = appState.activeSession;
     const sessMatchesStuRoom = Boolean(curSess && String(curSess.roomCode || '').trim().toUpperCase() === stuTypedRoom);
-    // หากผู้เข้าสอบสแกน QR รออยู่หน้าเข้าห้องสอบ ให้ดึงสถานะห้องสอบอัตโนมัติ ทันทีที่ผู้สอนกด Launch จะขึ้นชื่อข้อสอบให้เข้าสอบได้ทันที
     if (loginStepVisible && stuTypedRoom && (!curSess || !sessMatchesStuRoom || curSess.status === 'finished' || curSess.status === 'cleared')) {
       if (!studentRoomSyncInFlight) {
         await syncStudentRoomSessionFromCloud(stuTypedRoom);
       }
       return;
     }
-    // ขณะผู้เข้าสอบกำลังทำข้อสอบอยู่ ไม่ต้องดึงข้อมูลหนักของผู้เข้าสอบคนอื่นซ้ำทุกวินาที (ยกเว้นโหมด Teacher Paced ที่ต้องเช็กข้อปัจจุบันของผู้สอน)
     const isTeacherPaced = curSess && curSess.settings?.deliveryMethod === 'teacher_paced';
     if (!isTeacherPaced) return;
     const nowMs = Date.now();
@@ -6453,21 +7541,80 @@ async function pollLiveFromGoogleSheet(notify = false) {
     lastStudentTeacherPacedPollMs = nowMs;
   }
 
-  // หากหน้า Live Results ถูกล้างแล้วและไม่มี activeSession ในเครื่อง ให้ไม่ดึง session เก่ากลับมา
   if (!appState.activeSession && !notify) return;
 
   const activeRoom = (isStudentViewOpen ? (currentStudent.roomCode || String(document.getElementById('stuRoomInput')?.value || getTabRoomCode())) : getTabRoomCode()).toUpperCase().trim();
   const clearedSet = new Set(appState.clearedSessionIds || []);
   livePollInFlight = true;
   try {
-    // ใช้ช่องทางความเร็วสูง getLiveResponsesFast (~2KB, ~150ms) แทน getAllData (~750KB) เพื่อให้รายชื่อและผลคะแนนทั้งรอบแรกและรอบแก้ตัวขึ้นแบบ Real-time ทันที!
+    ensureSupabaseLiveSubscription();
+
+    // 1) ดึงผลสดตรงจาก Supabase PostgREST (~40ms เสริมกับ WebSocket Realtime ให้ไม่มีทางหลุดแม้เน็ตกระตุก!)
+    const sb = getSupabaseClient();
+    if (sb) {
+      let targetSess = appState.activeSession;
+      if (!targetSess || String(targetSess.roomCode || '').toUpperCase() !== activeRoom) {
+        const { data: sRows } = await sb
+          .from('exam_sessions')
+          .select('*')
+          .eq('room_code', activeRoom)
+          .in('status', ['active', 'paused'])
+          .order('started_at', { ascending: false })
+          .limit(1);
+        if (sRows && sRows.length > 0) {
+          const foundSess = mapSupabaseSessionToApp(sRows[0]);
+          if (!clearedSet.has(foundSess.id) && (isStudentViewOpen || isSessionVisibleToCurrentTrainer(foundSess))) {
+            if (!appState.quizzes.some(q => String(q.id) === String(foundSess.quizId))) {
+              const qObj = await fetchQuizByIdFromSupabase(foundSess.quizId);
+              if (qObj) appState.quizzes.unshift(qObj);
+            }
+            if (appState.quizzes.some(q => String(q.id) === String(foundSess.quizId))) {
+              appState.activeSession = foundSess;
+              if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
+                appState.activeSessionsByRoom = {};
+              }
+              appState.activeSessionsByRoom[activeRoom] = foundSess;
+              targetSess = foundSess;
+              ensureSupabaseLiveSubscription();
+            }
+          }
+        }
+      } else if (isStudentViewOpen && targetSess.settings?.deliveryMethod === 'teacher_paced') {
+        const { data: sRow } = await sb.from('exam_sessions').select('*').eq('session_id', String(targetSess.id)).maybeSingle();
+        if (sRow) {
+          appState.activeSession = mapSupabaseSessionToApp(sRow);
+          targetSess = appState.activeSession;
+        }
+      }
+
+      if (targetSess && !clearedSet.has(targetSess.id) && !isStudentViewOpen) {
+        const { data: rRows, error } = await sb
+          .from('exam_responses')
+          .select('*')
+          .eq('session_id', String(targetSess.id))
+          .order('started_at', { ascending: true });
+        if (!error && Array.isArray(rRows)) {
+          mergeRemoteSessionResponsesIntoState(rRows.map(mapSupabaseResponseToApp), targetSess.id, clearedSet);
+          saveAppState(false);
+          if (document.getElementById('view-live')?.classList.contains('active')) {
+            renderLiveResultsTable();
+          }
+          if (notify) showToast('⚡ ซิงค์รายชื่อและผลคะแนนสดจาก Supabase เรียบร้อยแล้ว!');
+          return;
+        }
+      } else if (isStudentViewOpen) {
+        syncStudentTeacherPacedIfActive();
+        return;
+      }
+    }
+
+    // Fallback กรณีไม่ได้ใช้ Supabase
+    if (!appSettings.gasWebAppUrl) return;
     let data = await callGoogleScript({
       action: 'getLiveResponsesFast',
       session_id: appState.activeSession?.id || '',
       room_code: activeRoom
     });
-
-    // Fallback กรณีผู้ใช้ยังไม่ได้กด Deploy Code.gs เวอร์ชันล่าสุดบน Apps Script
     if (!data || (data.status !== 'ok' && data.status !== 'empty')) {
       const legacyAll = await callGoogleScript({ action: 'getAllData' });
       if (legacyAll && legacyAll.status === 'ok') {
@@ -6484,29 +7631,7 @@ async function pollLiveFromGoogleSheet(notify = false) {
         };
       }
     }
-
     if (data && data.status === 'ok') {
-      if (data.session && data.session.status !== 'finished' && data.session.status !== 'cleared' && !clearedSet.has(data.session.id)) {
-        if (isStudentViewOpen || isSessionVisibleToCurrentTrainer(data.session)) {
-          if (!appState.quizzes.some(q => String(q.id) === String(data.session.quizId))) {
-            const fullSess = await callGoogleScript({
-              action: 'getLiveSessionData',
-              session_id: data.session.id,
-              room_code: activeRoom
-            });
-            if (fullSess && fullSess.status === 'ok' && fullSess.quiz) {
-              appState.quizzes.unshift(fullSess.quiz);
-            }
-          }
-          if (appState.quizzes.some(q => String(q.id) === String(data.session.quizId))) {
-            appState.activeSession = data.session;
-            if (!appState.activeSessionsByRoom || typeof appState.activeSessionsByRoom !== 'object') {
-              appState.activeSessionsByRoom = {};
-            }
-            appState.activeSessionsByRoom[activeRoom] = data.session;
-          }
-        }
-      }
       if (Array.isArray(data.responses) && appState.activeSession && !clearedSet.has(appState.activeSession.id)) {
         mergeRemoteSessionResponsesIntoState(data.responses, appState.activeSession.id, clearedSet);
       }
@@ -6523,11 +7648,35 @@ async function pollLiveFromGoogleSheet(notify = false) {
 }
 
 async function syncAllToGoogleSheets() {
+  showToast('☁️ กำลังบันทึกทุกชุดข้อสอบและห้องสอบขึ้น Supabase และสั่ง Apps Script ซิงก์เข้า Google Sheets...');
+  if (isSupabaseConfigured()) {
+    for (const rm of (appState.rooms || [])) {
+      await saveRoomToSupabase(rm);
+    }
+    for (const quiz of (appState.quizzes || [])) {
+      if (canCurrentTrainerAutoSyncQuiz(quiz)) {
+        await ensureQuizSyncedToCloud(quiz, { force: true });
+      }
+    }
+    if (appState.activeSession) {
+      await startSessionInSupabase(appState.activeSession);
+    }
+    const activeQuiz = appState.quizzes.find(q => q.id === appState.activeSession?.quizId) || appState.quizzes[0];
+    for (const r of (appState.responses || [])) {
+      if (activeQuiz) await syncStudentResponseToGoogleSheet(r, activeQuiz);
+    }
+    if (appSettings.gasWebAppUrl) {
+      await triggerAppsScriptSyncFromSupabase(true, { include_reports: true, force_all: true });
+    } else {
+      showToast('⚡ บันทึกข้อมูลทั้งหมดขึ้น Supabase เรียบร้อยแล้ว!');
+    }
+    return;
+  }
+
   if (!appSettings.gasWebAppUrl) {
     openModal('settingsModal');
     return showToast('กรุณาตั้งค่า Google Apps Script Web App URL ก่อนซิงค์ขึ้นคลาวด์');
   }
-  showToast('☁️ กำลังส่งรายชื่อห้องสอบ ชุดข้อสอบ และผลคะแนนทั้งหมดขึ้น Google Sheets...');
   if (Array.isArray(appState.rooms) && appState.rooms.length > 0) {
     await callGoogleScript({ action: 'saveRooms', rooms: appState.rooms });
   }
@@ -6696,6 +7845,9 @@ async function deleteReportById(reportId) {
   saveAppState();
   renderReportsList();
 
+  if (isSupabaseConfigured()) {
+    deleteReportFromSupabase(report.id);
+  }
   if (appSettings.gasWebAppUrl) {
     await callGoogleScript({
       action: 'deleteReport',
